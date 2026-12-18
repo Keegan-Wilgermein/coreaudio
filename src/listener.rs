@@ -8,6 +8,10 @@
 //! until a change arrives with
 //! [`block_until_change`](PropertyListener::block_until_change)
 //!
+//! A [`StatelessPropertyListener`] works the same way, but only reports that
+//! the property changed
+//! It never reads the new value, so a change costs no extra call to CoreAudio
+//!
 //! A [`CallbackListener`] instead hands every change straight to a closure on
 //! CoreAudio's notification thread, so nothing has to wait on a thread for it
 //! A [`CustomCallbackListener`] does the same for a custom property
@@ -40,7 +44,7 @@ use std::{
 
 // ---- Structs ------------
 
-/// Listener data that both listeners share
+/// Listener data that every listener shares
 struct Listener<D, A> {
     /// `AudioObjectID` this listener is registered on
     id: AudioObjectID,
@@ -75,6 +79,16 @@ struct ClientCallbackData<T> {
     sender: Sender<T>,
 }
 
+/// Data shared between the listener registration site and the C callback
+///
+/// Boxed and passed through the `*mut c_void` client-data pointer registered
+/// with CoreAudio
+/// The callback recovers this by casting back from the pointer
+struct StatelessClientCallbackData {
+    /// Sending end of the MPSC channel; the callback sends a `()` here on each change
+    sender: Sender<()>,
+}
+
 /// Watches a CoreAudio property for changes and delivers new values over a channel
 ///
 /// The type parameters carry compile-time information about the property:
@@ -97,7 +111,7 @@ impl<T, D, A> Drop for PropertyListener<T, D, A> {
         unsafe {
             AudioObjectRemovePropertyListener(
                 self.listener.id,
-                std::ptr::NonNull::from(&self.listener.address),
+                NonNull::from(&self.listener.address),
                 Some(io_callback::<T, D, A>),
                 self.callback_client_data as *mut c_void,
             );
@@ -122,15 +136,21 @@ impl<T, D, A> PropertyListener<T, D, A> {
         let callback_client_data =
             Box::into_raw(Box::new(ClientCallbackData { size, read, sender }));
 
-        unsafe {
+        let status = unsafe {
             AudioObjectAddPropertyListener(
                 id,
-                std::ptr::NonNull::from(&address),
+                NonNull::from(&address),
                 Some(io_callback::<T, D, A>),
                 callback_client_data as *mut c_void,
             )
-            .check()?;
+            .check()
         };
+
+        if let Err(error) = status {
+            // Never registered, so nothing else holds the pointer
+            drop(unsafe { Box::from_raw(callback_client_data) });
+            return Err(error);
+        }
 
         Ok(Self {
             listener: Listener::new(id, address),
@@ -193,6 +213,134 @@ impl<T, D, A> PropertyListener<T, D, A> {
     }
 }
 
+/// Watches a CoreAudio property for changes without reading its new value
+///
+/// Use this over a [`PropertyListener`] when it only matters that the property
+/// changed, since it skips the call to CoreAudio that reads the value
+///
+/// The type parameters carry compile-time information about the property:
+/// - `D` — the object kind the property belongs to (`Device`, `Stream`, etc)
+/// - `A` — the access mode (`ReadOnly` or `ReadWrite`)
+///
+/// Obtain a `StatelessPropertyListener` by calling `add_stateless_listener` on
+/// an [`AudioObject`](crate::AudioObject)
+/// Dropping it removes the listener
+pub struct StatelessPropertyListener<D, A> {
+    /// The listener information
+    listener: Listener<D, A>,
+    /// Shared callback context; kept alive for the duration of the listener
+    callback_client_data: *mut StatelessClientCallbackData,
+    /// Receiving end of the MPSC channel fed by the CoreAudio callback
+    receiver: Receiver<()>,
+}
+
+impl<D, A> Drop for StatelessPropertyListener<D, A> {
+    fn drop(&mut self) {
+        unsafe {
+            AudioObjectRemovePropertyListener(
+                self.listener.id,
+                NonNull::from(&self.listener.address),
+                Some(stateless_io_callback),
+                self.callback_client_data as *mut c_void,
+            );
+            drop(Box::from_raw(self.callback_client_data));
+        }
+    }
+}
+
+impl<D, A> StatelessPropertyListener<D, A> {
+    /// Registers a property listener on the object identified by `id`
+    ///
+    /// Only the address is needed, because the property is never read
+    pub(crate) fn try_new(
+        id: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+    ) -> Result<Self, CoreAudioError> {
+        let (sender, receiver) = mpsc::channel::<()>();
+
+        let callback_client_data =
+            Box::into_raw(Box::new(StatelessClientCallbackData { sender }));
+
+        let status = unsafe {
+            AudioObjectAddPropertyListener(
+                id,
+                NonNull::from(&address),
+                Some(stateless_io_callback),
+                callback_client_data as *mut c_void,
+            )
+            .check()
+        };
+
+        if let Err(error) = status {
+            // Never registered, so nothing else holds the pointer
+            drop(unsafe { Box::from_raw(callback_client_data) });
+            return Err(error);
+        }
+
+        Ok(Self {
+            listener: Listener::new(id, address),
+            callback_client_data,
+            receiver,
+        })
+    }
+
+    /// Unregisters the listener and releases all associated resources
+    ///
+    /// Equivalent to dropping `self`; provided for explicit, readable teardown
+    pub fn remove(self) {
+        drop(self);
+    }
+
+    /// Returns `Some(())` if the property has changed since the last call, or
+    /// `None` if it hasn't
+    ///
+    /// Does not block
+    /// Several changes are reported as one
+    /// Use [`changes_since_last_check`](Self::changes_since_last_check) to
+    /// count them
+    pub fn latest(&self) -> Option<()> {
+        self.receiver.try_iter().last()
+    }
+
+    /// Returns how many times the property has changed since the last call
+    ///
+    /// Does not block
+    /// Returns `0` if no changes have occurred
+    pub fn changes_since_last_check(&self) -> usize {
+        self.receiver.try_iter().count()
+    }
+
+    /// Blocks the calling thread until the property changes
+    ///
+    /// Returns immediately if a change is already waiting
+    ///
+    /// Returns [`ErrorKind::ListenerHangUp`] if the internal channel is closed
+    pub fn block_until_change(&self) -> Result<(), CoreAudioError> {
+        match self.receiver.recv() {
+            Ok(value) => Ok(value),
+            Err(_) => Err(CoreAudioError::from_error_kind(ErrorKind::ListenerHangUp)),
+        }
+    }
+
+    /// Blocks until a property change arrives or `duration` elapses
+    ///
+    /// Returns [`ErrorKind::ListenerTimeout`] on timeout and
+    /// [`ErrorKind::ListenerHangUp`] if the internal channel is closed
+    pub fn block_for_duration(&self, duration: Duration) -> Result<(), CoreAudioError> {
+        match self.receiver.recv_timeout(duration) {
+            Ok(value) => Ok(value),
+            Err(error) => match error {
+                RecvTimeoutError::Timeout => {
+                    Err(CoreAudioError::from_error_kind(ErrorKind::ListenerTimeout))
+                }
+                RecvTimeoutError::Disconnected => {
+                    Err(CoreAudioError::from_error_kind(ErrorKind::ListenerHangUp))
+                }
+            },
+        }
+    }
+}
+
 /// Data shared between a [`CallbackListener`] and its C callback
 struct SinkCallbackData<T> {
     /// The size of the data
@@ -234,7 +382,7 @@ impl<T, D, A> Drop for CallbackListener<T, D, A> {
         unsafe {
             AudioObjectRemovePropertyListener(
                 self.listener.id,
-                std::ptr::NonNull::from(&self.listener.address),
+                NonNull::from(&self.listener.address),
                 Some(sink_callback::<T, D, A>),
                 self.callback_client_data as *mut c_void,
             );
@@ -265,7 +413,7 @@ impl<T, D, A> CallbackListener<T, D, A> {
         let status = unsafe {
             AudioObjectAddPropertyListener(
                 id,
-                std::ptr::NonNull::from(&address),
+                NonNull::from(&address),
                 Some(sink_callback::<T, D, A>),
                 callback_client_data as *mut c_void,
             )
@@ -368,6 +516,28 @@ unsafe extern "C-unwind" fn io_callback<T, D, A>(
     };
 
     match client_data.sender.send(data) {
+        Ok(_) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// CoreAudio property listener callback for a [`StatelessPropertyListener`]
+///
+/// Called by CoreAudio on a private thread whenever the watched property
+/// changes
+/// Sends a `()` over the MPSC channel without reading the property
+///
+/// Not generic, so that it has a single address
+/// CoreAudio needs the same address to remove the listener
+unsafe extern "C-unwind" fn stateless_io_callback(
+    _device_id: u32,
+    _queue: u32,
+    _address: NonNull<AudioObjectPropertyAddress>,
+    client_data: *mut c_void,
+) -> OSStatus {
+    let client_data = unsafe { &*(client_data as *mut StatelessClientCallbackData) };
+
+    match client_data.sender.send(()) {
         Ok(_) => 0,
         Err(_) => -1,
     }

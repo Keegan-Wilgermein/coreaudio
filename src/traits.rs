@@ -13,12 +13,28 @@ use objc2_core_audio::AudioObjectPropertyAddress;
 
 // ---- Imports ------------
 use crate::encode::{bytes_u32, bytes_vec_u32};
+use crate::object::{AudioBox, Clock, Plugin, Unit};
 use crate::{
     Device, Global, Process, Property, SampleRateRange, Stream, System, Tap,
     property::{Listenable, NeedBoth, NeedElement, NeedQualifier, NoExtra, Qualifier, ReadWrite},
 };
 
 // ---- Traits ------------
+
+/// Implemented on anything that can be
+/// used as `C` in an `AudioObject<C>`
+pub trait Object {}
+
+impl Object for System {}
+impl Object for Device {}
+impl Object for Stream {}
+impl Object for Plugin {}
+impl Object for AudioBox {}
+impl Object for Clock {}
+impl Object for Unit {}
+impl Object for Tap {}
+impl Object for Process {}
+
 
 /// Asserts that a property's object type is compatible with an `AudioObject<T>`
 ///

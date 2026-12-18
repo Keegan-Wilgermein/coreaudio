@@ -11,18 +11,11 @@
 
 // ---- Imports ------------
 use crate::{
-    data_types::{CustomPropertyDataType, CustomPropertyInfo, CustomValue, PropertySize, Scope},
-    encode::{encode_bytes, encode_custom},
-    errors::{CoreAudioError, ErrorKind, OSStatusCheck},
-    io_proc::{AudioBuffer, IOProc},
-    listener::{CallbackListener, CustomCallbackListener, PropertyListener},
-    property::{
+    data_types::{CustomPropertyDataType, CustomPropertyInfo, CustomValue, PropertySize, Scope}, encode::{encode_bytes, encode_custom}, errors::{CoreAudioError, ErrorKind, OSStatusCheck}, io_proc::{AudioBuffer, IOProc}, listener::{CallbackListener, CustomCallbackListener, PropertyListener, StatelessPropertyListener}, property::{
         DEVICE_INPUT_STREAMS, DEVICE_OUTPUT_STREAMS, NoExtra, Property, ReadWrite,
         SYSTEM_DEFAULT_INPUT, SYSTEM_DEFAULT_OUTPUT, SYSTEM_DEVICES, SYSTEM_PROCESS_OBJECT_LIST,
         Silent,
-    },
-    read::{read_bytes, read_custom},
-    traits::{CanListen, HasAllData, IntoNonNull, ObjectCompatibleWith, PtrIntoNonNull, Writeable},
+    }, read::{read_bytes, read_custom}, traits::{CanListen, HasAllData, IntoNonNull, Object, ObjectCompatibleWith, PtrIntoNonNull, Writeable},
 };
 use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
@@ -54,7 +47,7 @@ pub struct System;
 pub struct Plugin;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Box;
+pub struct AudioBox;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Clock;
@@ -97,7 +90,7 @@ pub struct Tap;
 /// and determines which `impl` blocks, and therefore which methods
 /// and properties, are available on this value
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AudioObject<T> {
+pub struct AudioObject<T: Object> {
     /// Raw CoreAudio object identifier
     id: AudioObjectID,
     _marker: PhantomData<T>,
@@ -153,7 +146,7 @@ impl From<u32> for AudioObject<Tap> {
     }
 }
 
-impl<C> AudioObject<C> {
+impl<C: Object> AudioObject<C> {
     /// Returns the raw `AudioObjectID` for this object
     pub fn id(&self) -> u32 {
         self.id
@@ -357,6 +350,28 @@ impl<C> AudioObject<C> {
         PropertyListener::try_new(self.id, property.size, property.address, property.read)
     }
 
+    /// Registers a listener that only reports that a property changed
+    ///
+    /// Works like [`add_listener`](Self::add_listener), and the same property
+    /// rules apply, but it never reads the new value
+    ///
+    /// This is useful for cases where you need to know something changed,
+    /// don't care what it changed to, and don't want the overhead of another
+    /// call to CoreAudio on every change
+    ///
+    /// Drop the returned [`StatelessPropertyListener`] to unregister
+    pub fn add_stateless_listener<V, D, A, L, E>(
+        &self,
+        property: Property<V, D, A, L, E>,
+    ) -> Result<StatelessPropertyListener<D, A>, CoreAudioError>
+    where
+        D: ObjectCompatibleWith<C>,
+        L: CanListen,
+        E: HasAllData,
+    {
+        StatelessPropertyListener::try_new(self.id, property.address)
+    }
+
     /// Registers a listener for a property scoped to `C` compatible AudioObjects
     ///
     /// Unlike a normal listener, it calls `sink` on each change
@@ -411,6 +426,34 @@ impl<C> AudioObject<C> {
         value: V,
     ) -> Result<(), CoreAudioError> {
         set_property_internal(self.id, property, value)
+    }
+
+    /// Forcefully registers a stateless listener for a property
+    ///
+    /// Use this if you have to interact with a
+    /// device that doesn't follow the normal conventions
+    ///
+    /// # Safety
+    /// Unlike the normal listener, this version
+    /// will ignore whether the property is
+    /// - [`Listenable`](crate::property::Listenable)
+    /// - Has an element
+    /// - Has qualifier data
+    /// - Is being called on the correct kind of device
+    ///
+    /// CoreAudio accepts a listener on any property, so this
+    /// can't misbehave, but it may never fire
+    /// It's up to the caller to know the property really does notify
+    ///
+    /// Unlike [`force_add_listener`](Self::force_add_listener), it never reads
+    /// the property, so it also works on properties that need a qualifier
+    ///
+    /// Drop the returned [`StatelessPropertyListener`] to unregister
+    pub unsafe fn force_add_stateless_listener<V, D, A, L, E>(
+        &self,
+        property: Property<V, D, A, L, E>,
+    ) -> Result<StatelessPropertyListener<D, A>, CoreAudioError> {
+        StatelessPropertyListener::try_new(self.id, property.address)
     }
 
     /// Forcefully registers a listener for a property

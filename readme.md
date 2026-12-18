@@ -14,10 +14,12 @@ Properties carry phantom types encoding their value type, owning object, read/wr
 Properties that require an element (channel) or qualifier data expose `.for_element(n)` and `.with_qualifier(value)` builder methods. Forgetting to call them is a compile error.
 - **Property listeners**<br>
 Subscribe to property changes with `add_listener`, then poll with `latest()`, drain with `all_since_last_check()`, or block with `block_until_change()` / `block_for_duration()`.
+- **Stateless listeners**<br>
+`add_stateless_listener` only tells you that a property changed, and skips the call to CoreAudio that reads its new value.
 - **Callback listeners**<br>
 `add_listener_with` hands every change straight to a closure on CoreAudio's notification thread, in order, with nothing blocking a thread to wait for it.
 - **Force methods**<br>
-`force_set_property`, `force_add_listener` and `force_add_listener_with` skip the property checks for devices that don't follow the usual conventions.
+`force_set_property`, `force_add_listener`, `force_add_stateless_listener` and `force_add_listener_with` skip the property checks for devices that don't follow the usual conventions.
 - **IO Procs**<br>
 Register audio render callbacks on devices with `add_io_proc` and control playback with `play()` / `pause()`. Every buffer also carries the cycle's `Time` stamps, with the sample, host, word clock and SMPTE clocks each returned only if the device filled them in.
 - **Aggregate devices**<br>
@@ -116,6 +118,32 @@ match listener.block_for_duration(Duration::from_secs(5)) {
 }
 ```
 
+### Listening without reading the value
+
+If you only need to know that something changed, `add_stateless_listener` saves a call to CoreAudio on every change. It's polled like a normal listener, but there's no value to return.
+
+```rust
+use coreaudio::{AudioObject, System, SYSTEM_DEVICES};
+use std::time::Duration;
+
+let system = AudioObject::<System>::default();
+let listener = system.add_stateless_listener(SYSTEM_DEVICES)?;
+
+// Non-blocking: `Some(())` if anything changed since the last call
+if listener.latest().is_some() {
+    println!("The device list changed");
+}
+
+// Non-blocking: how many changes there have been since the last call
+println!("{} changes", listener.changes_since_last_check());
+
+// Blocking with timeout
+match listener.block_for_duration(Duration::from_secs(5)) {
+    Ok(()) => println!("The device list changed"),
+    Err(e) => println!("Timed out or error: {e}"),
+}
+```
+
 ### Calling a closure on every change
 
 `add_listener_with` skips the channel: every change is handed straight to a closure, in the order CoreAudio reports it, along with any error reading the new value. The closure runs on CoreAudio's notification thread, so keep it short and hand the value on to wherever the work happens. The returned `CallbackListener` can be moved between threads, and dropping it unregisters the listener.
@@ -194,7 +222,7 @@ let device = aggregate.device();
 
 ### Properties that require an element or qualifier
 
-Some properties target a specific channel (element) or need a qualifier value before they can be used. Call `.for_element()`, `.with_qualifier()`, or both, in either order, to complete the property. Forgetting is a compile error.
+Some properties target a specific channel (element) or need a qualifier value before they can be used. Call `.for_element()` or `.with_qualifier()` to complete the property. Forgetting is a compile error.
 
 Channel names are usually per direction, so read them with `DEVICE_INPUT_ELEMENT_NAME` or `DEVICE_OUTPUT_ELEMENT_NAME`; the global `OBJECT_ELEMENT_NAME` often reads empty on the same device.
 
@@ -212,7 +240,7 @@ let name: String = device.get_property(DEVICE_INPUT_ELEMENT_NAME.for_element(1))
 use coreaudio::{
     AudioObject, System, Scope,
     DEVICE_OUTPUT_VOLUME_SCALAR, DEVICE_OUTPUT_MUTE,
-    DEVICE_DATA_SOURCE, DEVICE_DATA_SOURCE_NAME,
+    DEVICE_UID, SYSTEM_TRANSLATE_UID_TO_DEVICE,
     MissingElement, MissingQualifier,
 };
 
@@ -225,16 +253,9 @@ let volume: f32 = device.get_property(DEVICE_OUTPUT_VOLUME_SCALAR.for_element(1)
 // Element-only: mute output channel 1
 device.set_property(DEVICE_OUTPUT_MUTE.for_element(1), true)?;
 
-// Element-only: read the active data source on channel 1
-let source_id: u32 = device.get_property(DEVICE_DATA_SOURCE.for_element(1))?;
-
-// Element + qualifier: look up the name of that source
-let source_name: String = device.get_property(
-    DEVICE_DATA_SOURCE_NAME
-        .for_element(1)
-        .with_qualifier(source_id)
-)?;
-println!("Active source: {source_name}");
+// Qualifier: look up a device's ID by its UID
+let uid: String = device.get_property(DEVICE_UID)?;
+let id: u32 = system.get_property(SYSTEM_TRANSLATE_UID_TO_DEVICE.with_qualifier(uid))?;
 ```
 
 ### Bypassing the property checks
@@ -242,9 +263,9 @@ println!("Active source: {source_name}");
 The typed `get_property`, `set_property` and `add_listener` refuse properties the crate marks as unsupported. The markers describe what was tested, though some devices don't follow the usual conventions. The `force_` methods skip the checks and leave it to you to know the property behaves.
 
 - `force_set_property` skips the writable, element, qualifier and object-kind checks. It is `unsafe`, because a bad write can change a device in ways the crate can't predict.
-- `force_add_listener` and `force_add_listener_with` skip the `Listenable`, element, qualifier, and object-kind checks.
+- `force_add_listener`, `force_add_stateless_listener` and `force_add_listener_with` skip the `Listenable`, element, qualifier, and object-kind checks.
 
-The listener reads the property with no qualifier data, so a property that needs a qualifier fails to read. `force_add_listener_with` hands that error to your closure, so use it when you aren't sure the property works.
+`force_add_listener` and `force_add_listener_with` read the property with no qualifier data, so a property that needs a qualifier fails to read. `force_add_stateless_listener` never reads it, so it doesn't have that problem. `force_add_listener_with` hands that error to your closure, so use it when you aren't sure the property works.
 
 ```rust
 use coreaudio::{AudioObject, System, Scope, DEVICE_CAN_BE_DEFAULT, DEVICE_OUTPUT_VOLUME_SCALAR};
@@ -392,7 +413,8 @@ println!("Valid sample rates: {:?}", sample_rates.valid_rates());
 
 Properties marked **element** require `.for_element(channel)` before use.  
 Properties marked **qualifier** require `.with_qualifier(value)` before use.  
-Properties marked **both** require both calls (in either order).
+Properties marked **translate** convert a value you give them. Read them with `translate`, not `get_property`.  
+Properties marked **deprecated** are deprecated by CoreAudio, and may not work on newer devices.
 
 Device properties named `DEVICE_INPUT_*` or `DEVICE_OUTPUT_*` read the input or output side of the device, and `DEVICE_PLAY_THRU_*` read its play-through side. The rest are global, except `DEVICE_PROCESS_MUTE` and the `DEVICE_VOICE_ACTIVITY_DETECTION_*` properties, which are input scoped. Many devices only implement a control on one side, so if the global property fails, try the scoped one.
 
@@ -415,6 +437,8 @@ Device properties named `DEVICE_INPUT_*` or `DEVICE_OUTPUT_*` read the input or 
 | `OBJECT_SERIAL_NUMBER` | `String` | Read | No | — |
 | `OBJECT_FIRMWARE_VERSION` | `String` | Read | No | — |
 | `OBJECT_CUSTOM_PROPERTY_INFO_LIST` | `Vec<CustomPropertyInfo>` | Read | Yes | — |
+| `OBJECT_LISTENER_ADDED` | `PropertyAddress` | Read | No | — |
+| `OBJECT_LISTENER_REMOVED` | `PropertyAddress` | Read | No | — |
 
 ### Device properties
 
@@ -458,18 +482,18 @@ Device properties named `DEVICE_INPUT_*` or `DEVICE_OUTPUT_*` read the input or 
 | `DEVICE_IO_CYCLE_USAGE` | `f32` | Read/Write | Yes | — |
 | `DEVICE_CLOCK_SOURCE` | `u32` | Read/Write | Yes | — |
 | `DEVICE_CLOCK_SOURCES` | `Vec<u32>` | Read | Yes | — |
-| `DEVICE_CLOCK_SOURCE_NAME` | `String` | Read | No | qualifier: `u32` |
-| `DEVICE_CLOCK_SOURCE_KIND` | `u32` | Read | No | qualifier: `u32` |
+| `DEVICE_CLOCK_SOURCE_NAME` | `ValueTranslation<u32, String>` | Read | No | translate |
+| `DEVICE_CLOCK_SOURCE_KIND` | `ValueTranslation<u32, u32>` | Read | No | translate |
 | `DEVICE_PLAY_THRU_DESTINATION` | `u32` | Read/Write | Yes | — |
 | `DEVICE_PLAY_THRU_DESTINATIONS` | `Vec<u32>` | Read | No | — |
-| `DEVICE_PLAY_THRU_DESTINATION_NAME` | `String` | Read | No | qualifier: `u32` |
+| `DEVICE_PLAY_THRU_DESTINATION_NAME` | `ValueTranslation<u32, String>` | Read | No | translate |
 | `DEVICE_PLAY_THRU` | `bool` | Read/Write | Yes | element |
 | `DEVICE_PLAY_THRU_SOLO` | `bool` | Read/Write | Yes | element |
 | `DEVICE_PLAY_THRU_VOLUME_SCALAR` | `f32` | Read/Write | Yes | element |
 | `DEVICE_PLAY_THRU_VOLUME_DECIBELS` | `f32` | Read/Write | Yes | element |
 | `DEVICE_PLAY_THRU_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | element |
-| `DEVICE_PLAY_THRU_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element |
-| `DEVICE_PLAY_THRU_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element |
+| `DEVICE_PLAY_THRU_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element, translate |
+| `DEVICE_PLAY_THRU_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element, translate |
 | `DEVICE_PLAY_THRU_STEREO_PAN` | `f32` | Read/Write | Yes | element |
 | `DEVICE_PLAY_THRU_STEREO_PAN_CHANNELS` | `ChannelPair` | Read | No | element |
 | `DEVICE_INPUT_ELEMENT_NAME` | `String` | Read/Write | Yes | element |
@@ -487,22 +511,22 @@ Device properties named `DEVICE_INPUT_*` or `DEVICE_OUTPUT_*` read the input or 
 | `DEVICE_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | element |
 | `DEVICE_OUTPUT_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | element |
 | `DEVICE_INPUT_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | element |
-| `DEVICE_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element |
-| `DEVICE_INPUT_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element |
-| `DEVICE_OUTPUT_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element |
-| `DEVICE_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element |
-| `DEVICE_INPUT_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element |
-| `DEVICE_OUTPUT_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element |
+| `DEVICE_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element, translate |
+| `DEVICE_INPUT_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element, translate |
+| `DEVICE_OUTPUT_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element, translate |
+| `DEVICE_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element, translate |
+| `DEVICE_INPUT_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element, translate |
+| `DEVICE_OUTPUT_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element, translate |
 | `DEVICE_SUB_VOLUME_SCALAR` | `f32` | Read/Write | Yes | element |
 | `DEVICE_OUTPUT_SUB_VOLUME_SCALAR` | `f32` | Read/Write | Yes | element |
 | `DEVICE_SUB_VOLUME_DECIBELS` | `f32` | Read/Write | Yes | element |
 | `DEVICE_OUTPUT_SUB_VOLUME_DECIBELS` | `f32` | Read/Write | Yes | element |
 | `DEVICE_SUB_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | element |
 | `DEVICE_OUTPUT_SUB_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | element |
-| `DEVICE_SUB_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element |
-| `DEVICE_OUTPUT_SUB_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element |
-| `DEVICE_SUB_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element |
-| `DEVICE_OUTPUT_SUB_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element |
+| `DEVICE_SUB_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element, translate |
+| `DEVICE_OUTPUT_SUB_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element, translate |
+| `DEVICE_SUB_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element, translate |
+| `DEVICE_OUTPUT_SUB_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element, translate |
 | `DEVICE_STEREO_PAN` | `f32` | Read/Write | Yes | element |
 | `DEVICE_INPUT_STEREO_PAN` | `f32` | Read/Write | Yes | element |
 | `DEVICE_OUTPUT_STEREO_PAN` | `f32` | Read/Write | Yes | element |
@@ -540,30 +564,30 @@ Device properties named `DEVICE_INPUT_*` or `DEVICE_OUTPUT_*` read the input or 
 | `DEVICE_DATA_SOURCES` | `Vec<u32>` | Read | No | element |
 | `DEVICE_INPUT_DATA_SOURCES` | `Vec<u32>` | Read | No | element |
 | `DEVICE_OUTPUT_DATA_SOURCES` | `Vec<u32>` | Read | No | element |
-| `DEVICE_DATA_SOURCE_NAME` | `String` | Read | No | element + qualifier: `u32` |
-| `DEVICE_INPUT_DATA_SOURCE_NAME` | `String` | Read | No | element + qualifier: `u32` |
-| `DEVICE_OUTPUT_DATA_SOURCE_NAME` | `String` | Read | No | element + qualifier: `u32` |
-| `DEVICE_DATA_SOURCE_KIND` | `u32` | Read | No | element + qualifier: `u32` |
-| `DEVICE_INPUT_DATA_SOURCE_KIND` | `u32` | Read | No | element + qualifier: `u32` |
-| `DEVICE_OUTPUT_DATA_SOURCE_KIND` | `u32` | Read | No | element + qualifier: `u32` |
+| `DEVICE_DATA_SOURCE_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
+| `DEVICE_INPUT_DATA_SOURCE_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
+| `DEVICE_OUTPUT_DATA_SOURCE_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
+| `DEVICE_DATA_SOURCE_KIND` | `ValueTranslation<u32, u32>` | Read | No | element, translate |
+| `DEVICE_INPUT_DATA_SOURCE_KIND` | `ValueTranslation<u32, u32>` | Read | No | element, translate |
+| `DEVICE_OUTPUT_DATA_SOURCE_KIND` | `ValueTranslation<u32, u32>` | Read | No | element, translate |
 | `DEVICE_CHANNEL_NOMINAL_LINE_LEVEL` | `u32` | Read/Write | Yes | element |
 | `DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVEL` | `u32` | Read/Write | Yes | element |
 | `DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVEL` | `u32` | Read/Write | Yes | element |
 | `DEVICE_CHANNEL_NOMINAL_LINE_LEVELS` | `Vec<u32>` | Read | No | element |
 | `DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVELS` | `Vec<u32>` | Read | No | element |
 | `DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVELS` | `Vec<u32>` | Read | No | element |
-| `DEVICE_CHANNEL_NOMINAL_LINE_LEVEL_NAME` | `String` | Read | No | element + qualifier: `u32` |
-| `DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME` | `String` | Read | No | element + qualifier: `u32` |
-| `DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME` | `String` | Read | No | element + qualifier: `u32` |
+| `DEVICE_CHANNEL_NOMINAL_LINE_LEVEL_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
+| `DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
+| `DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
 | `DEVICE_HIGH_PASS_FILTER_SETTING` | `u32` | Read/Write | Yes | element |
 | `DEVICE_INPUT_HIGH_PASS_FILTER_SETTING` | `u32` | Read/Write | Yes | element |
 | `DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTING` | `u32` | Read/Write | Yes | element |
 | `DEVICE_HIGH_PASS_FILTER_SETTINGS` | `Vec<u32>` | Read | No | element |
 | `DEVICE_INPUT_HIGH_PASS_FILTER_SETTINGS` | `Vec<u32>` | Read | No | element |
 | `DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTINGS` | `Vec<u32>` | Read | No | element |
-| `DEVICE_HIGH_PASS_FILTER_SETTING_NAME` | `String` | Read | No | element + qualifier: `u32` |
-| `DEVICE_INPUT_HIGH_PASS_FILTER_SETTING_NAME` | `String` | Read | No | element + qualifier: `u32` |
-| `DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTING_NAME` | `String` | Read | No | element + qualifier: `u32` |
+| `DEVICE_HIGH_PASS_FILTER_SETTING_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
+| `DEVICE_INPUT_HIGH_PASS_FILTER_SETTING_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
+| `DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTING_NAME` | `ValueTranslation<u32, String>` | Read | No | element, translate |
 | `DEVICE_ICON` | `PathBuf` | Read | No | — |
 | `DEVICE_CONTROL_LIST` | `Vec<u32>` | Read | Yes | — |
 | `DEVICE_PLUGIN` | `i32` | Read | Yes | — |
@@ -577,6 +601,66 @@ Device properties named `DEVICE_INPUT_*` or `DEVICE_OUTPUT_*` read the input or 
 | `DEVICE_PROCESS_MUTE` | `bool` | Read/Write | Yes | — |
 | `DEVICE_VOICE_ACTIVITY_DETECTION_ENABLE` | `bool` | Read/Write | Yes | — |
 | `DEVICE_VOICE_ACTIVITY_DETECTION_STATE` | `bool` | Read | Yes | — |
+| `DEVICE_INPUT_OWNED_OBJECTS` | `Vec<u32>` | Read | Yes | qualifier: `Vec<u32>` |
+| `DEVICE_OUTPUT_OWNED_OBJECTS` | `Vec<u32>` | Read | Yes | qualifier: `Vec<u32>` |
+| `DEVICE_STREAMS` | `Vec<u32>` | Read | Yes | — |
+| `DEVICE_PREFERRED_CHANNEL_LAYOUT` | `ChannelLayout` | Read/Write | Yes | — |
+| `DEVICE_INPUT_IO_PROC_STREAM_USAGE` | `IOProcStreamUsage` | Read/Write | No | translate |
+| `DEVICE_OUTPUT_IO_PROC_STREAM_USAGE` | `IOProcStreamUsage` | Read/Write | No | translate |
+| `DEVICE_IO_THREAD_OS_WORKGROUP` | `OSWorkgroup` | Read | No | — |
+| `DEVICE_GLOBAL_PROCESS_MUTE` | `bool` | Read/Write | Yes | — |
+| `DEVICE_OUTPUT_PROCESS_MUTE` | `bool` | Read/Write | Yes | — |
+| `DEVICE_GLOBAL_VOICE_ACTIVITY_DETECTION_ENABLE` | `bool` | Read/Write | Yes | — |
+| `DEVICE_GLOBAL_VOICE_ACTIVITY_DETECTION_STATE` | `bool` | Read | Yes | — |
+| `DEVICE_INPUT_SUGGESTED_REFERENCE_DEVICE` | `String` | Read/Write | Yes | — |
+| `DEVICE_INPUT_VIRTUAL_MAIN_VOLUME` | `f32` | Read/Write | Yes | — |
+| `DEVICE_OUTPUT_VIRTUAL_MAIN_VOLUME` | `f32` | Read/Write | Yes | — |
+| `DEVICE_INPUT_VIRTUAL_MAIN_BALANCE` | `f32` | Read/Write | Yes | — |
+| `DEVICE_OUTPUT_VIRTUAL_MAIN_BALANCE` | `f32` | Read/Write | Yes | — |
+| `DEVICE_OUTPUT_PHANTOM_POWER` | `bool` | Read/Write | Yes | element |
+| `DEVICE_INPUT_SUB_VOLUME_SCALAR` | `f32` | Read/Write | Yes | element |
+| `DEVICE_INPUT_SUB_VOLUME_DECIBELS` | `f32` | Read/Write | Yes | element |
+| `DEVICE_INPUT_SUB_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | element |
+| `DEVICE_INPUT_SUB_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | element, translate |
+| `DEVICE_INPUT_SUB_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | element, translate |
+| `DEVICE_INPUT_SUB_MUTE` | `bool` | Read/Write | Yes | element |
+| `DEVICE_INPUT_VOLUME_TRANSFER_FUNCTION` | `VolumeTransferFunction` | Read/Write | Yes | element, deprecated |
+| `DEVICE_OUTPUT_VOLUME_TRANSFER_FUNCTION` | `VolumeTransferFunction` | Read/Write | Yes | element, deprecated |
+| `DEVICE_PLAY_THRU_VOLUME_TRANSFER_FUNCTION` | `VolumeTransferFunction` | Read/Write | Yes | element, deprecated |
+| `DEVICE_INPUT_SUB_VOLUME_TRANSFER_FUNCTION` | `VolumeTransferFunction` | Read/Write | Yes | element, deprecated |
+| `DEVICE_OUTPUT_SUB_VOLUME_TRANSFER_FUNCTION` | `VolumeTransferFunction` | Read/Write | Yes | element, deprecated |
+| `DEVICE_DRIVER_SHOULD_OWN_ISUB` | `bool` | Read/Write | Yes | deprecated |
+| `DEVICE_NAME_C_STRING` | `String` | Read | No | deprecated |
+| `DEVICE_MANUFACTURER_C_STRING` | `String` | Read | No | deprecated |
+| `DEVICE_INPUT_REGISTER_BUFFER_LIST` | `RegisteredBufferList` | Read/Write | No | deprecated |
+| `DEVICE_OUTPUT_REGISTER_BUFFER_LIST` | `RegisteredBufferList` | Read/Write | No | deprecated |
+| `DEVICE_INPUT_BUFFER_SIZE` | `u32` | Read/Write | Yes | element, deprecated |
+| `DEVICE_OUTPUT_BUFFER_SIZE` | `u32` | Read/Write | Yes | element, deprecated |
+| `DEVICE_INPUT_BUFFER_SIZE_RANGE` | `BufferByteSizeRange` | Read | No | element, deprecated |
+| `DEVICE_OUTPUT_BUFFER_SIZE_RANGE` | `BufferByteSizeRange` | Read | No | element, deprecated |
+| `DEVICE_INPUT_CHANNEL_NAME_C_STRING` | `String` | Read/Write | Yes | element, deprecated |
+| `DEVICE_OUTPUT_CHANNEL_NAME_C_STRING` | `String` | Read/Write | Yes | element, deprecated |
+| `DEVICE_INPUT_CHANNEL_CATEGORY_NAME_C_STRING` | `String` | Read | No | element, deprecated |
+| `DEVICE_OUTPUT_CHANNEL_CATEGORY_NAME_C_STRING` | `String` | Read | No | element, deprecated |
+| `DEVICE_INPUT_CHANNEL_NUMBER_NAME_C_STRING` | `String` | Read | No | element, deprecated |
+| `DEVICE_OUTPUT_CHANNEL_NUMBER_NAME_C_STRING` | `String` | Read | No | element, deprecated |
+| `DEVICE_SUPPORTS_MIXING` | `bool` | Read | Yes | deprecated |
+| `DEVICE_INPUT_STREAM_FORMAT` | `StreamDescription` | Read/Write | Yes | element, deprecated |
+| `DEVICE_OUTPUT_STREAM_FORMAT` | `StreamDescription` | Read/Write | Yes | element, deprecated |
+| `DEVICE_INPUT_STREAM_FORMATS` | `Vec<StreamDescription>` | Read | Yes | element, deprecated |
+| `DEVICE_OUTPUT_STREAM_FORMATS` | `Vec<StreamDescription>` | Read | Yes | element, deprecated |
+| `DEVICE_INPUT_STREAM_FORMAT_SUPPORTED` | `StreamDescription` | Read | No | element, translate, deprecated |
+| `DEVICE_OUTPUT_STREAM_FORMAT_SUPPORTED` | `StreamDescription` | Read | No | element, translate, deprecated |
+| `DEVICE_INPUT_STREAM_FORMAT_MATCH` | `StreamDescription` | Read | No | element, translate, deprecated |
+| `DEVICE_OUTPUT_STREAM_FORMAT_MATCH` | `StreamDescription` | Read | No | element, translate, deprecated |
+| `DEVICE_INPUT_DATA_SOURCE_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | element, translate, deprecated |
+| `DEVICE_OUTPUT_DATA_SOURCE_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | element, translate, deprecated |
+| `DEVICE_CLOCK_SOURCE_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | translate, deprecated |
+| `DEVICE_PLAY_THRU_DESTINATION_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | translate, deprecated |
+| `DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | element, translate, deprecated |
+| `DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | element, translate, deprecated |
+| `DEVICE_INPUT_HIGH_PASS_FILTER_SETTING_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | element, translate, deprecated |
+| `DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTING_NAME_C_STRING` | `ValueTranslation<u32, String>` | Read | No | element, translate, deprecated |
 
 ### Aggregate and end point device properties
 
@@ -592,6 +676,8 @@ These are read from an `AudioObject<Device>`. The `AGGREGATE_*` properties only 
 | `AGGREGATE_SUB_TAP_LIST` | `Vec<u32>` | Read | Yes | — |
 | `END_POINT_LIST` | `Vec<u32>` | Read | Yes | — |
 | `END_POINT_IS_PRIVATE` | `i32` | Read | No | — |
+| `AGGREGATE_COMPOSITION` | `PropertyList` | Read/Write | Yes | — |
+| `END_POINT_COMPOSITION` | `PropertyList` | Read | Yes | — |
 
 ### Stream properties
 
@@ -607,6 +693,9 @@ These are read from an `AudioObject<Device>`. The `AGGREGATE_*` properties only 
 | `STREAM_AVAILABLE_PHYSICAL_FORMATS` | `Vec<StreamRangedDescription>` | Read | Yes | — |
 | `TERMINAL_TYPE` | `TerminalType` | Read | Yes | — |
 | `STARTING_CHANNEL` | `u32` | Read | Yes | — |
+| `STREAM_PHYSICAL_FORMATS` | `Vec<StreamDescription>` | Read | Yes | deprecated |
+| `STREAM_PHYSICAL_FORMAT_SUPPORTED` | `StreamDescription` | Read | No | translate, deprecated |
+| `STREAM_PHYSICAL_FORMAT_MATCH` | `StreamDescription` | Read | No | translate, deprecated |
 
 ### System properties
 
@@ -623,9 +712,9 @@ These are read from an `AudioObject<Device>`. The `AGGREGATE_*` properties only 
 | `SYSTEM_MIX_STEREO_TO_MONO` | `bool` | Read/Write | No | — |
 | `SYSTEM_POWER_HINT` | `PowerHint` | Read/Write | No | — |
 | `SYSTEM_PROCESS_IS_AUDIBLE` | `bool` | Read/Write | Yes | — |
-| `SYSTEM_PROCESS_IS_MASTER` | `bool` | Read | No | — |
+| `SYSTEM_PROCESS_IS_MASTER` | `bool` | Read | No | deprecated |
 | `SYSTEM_USER_SESSION_IS_ACTIVE_OR_HEADLESS` | `bool` | Read | Yes | — |
-| `SYSTEM_USER_ID_CHANGED` | `u32` | Read/Write | Yes | — |
+| `SYSTEM_USER_ID_CHANGED` | `u32` | Write | Yes | — |
 | `SYSTEM_SERVICE_RESTARTED` | `u32` | Read | Yes | — |
 | `SYSTEM_DEFAULT_SYSTEM_OUTPUT` | `u32` | Read/Write | Yes | — |
 | `SYSTEM_BOX_LIST` | `Vec<u32>` | Read | Yes | — |
@@ -642,6 +731,16 @@ These are read from an `AudioObject<Device>`. The `AGGREGATE_*` properties only 
 | `SYSTEM_TRANSLATE_UID_TO_TAP` | `u32` | Read | No | qualifier: `String` |
 | `SYSTEM_TRANSLATE_PID_TO_PROCESS` | `u32` | Read | No | qualifier: `i32` |
 | `SYSTEM_PROCESS_INPUT_MUTE` | `bool` | Read/Write | Yes | — |
+| `SYSTEM_PROCESS_IS_MAIN` | `bool` | Read | No | — |
+| `SYSTEM_RUN_LOOP` | `Option<CFRunLoop>` | Read/Write | No | deprecated |
+| `SYSTEM_DEVICE_FOR_UID` | `ValueTranslation<String, u32>` | Read | No | translate, deprecated |
+| `SYSTEM_PLUGIN_FOR_BUNDLE_ID` | `ValueTranslation<String, u32>` | Read | No | translate, deprecated |
+| `SYSTEM_BOOT_CHIME_VOLUME_SCALAR` | `f32` | Read/Write | Yes | deprecated |
+| `SYSTEM_BOOT_CHIME_VOLUME_DECIBELS` | `f32` | Read/Write | Yes | deprecated |
+| `SYSTEM_BOOT_CHIME_VOLUME_RANGE_DECIBELS` | `DBRange` | Read | No | deprecated |
+| `SYSTEM_BOOT_CHIME_VOLUME_SCALAR_TO_DECIBELS` | `f32` | Read | No | translate, deprecated |
+| `SYSTEM_BOOT_CHIME_VOLUME_DECIBELS_TO_SCALAR` | `f32` | Read | No | translate, deprecated |
+| `SYSTEM_BOOT_CHIME_VOLUME_TRANSFER_FUNCTION` | `VolumeTransferFunction` | Read/Write | Yes | deprecated |
 
 ### Process properties
 
@@ -661,6 +760,114 @@ These are read from an `AudioObject<Device>`. The `AGGREGATE_*` properties only 
 |---|---|---|---|---|
 | `TAP_UID` | `String` | Read | No | — |
 | `TAP_FORMAT` | `StreamDescription` | Read | Yes | — |
+| `TAP_DESCRIPTION` | `TapDescription` | Read/Write | Yes | — |
+
+### Sub-device properties
+
+For the sub-devices an aggregate device owns, which are in its `OBJECT_OWNED_OBJECTS` with the class `asub`.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `SUB_DEVICE_EXTRA_LATENCY` | `f64` | Read/Write | Yes | — |
+| `SUB_DEVICE_DRIFT_COMPENSATION` | `bool` | Read/Write | Yes | — |
+| `SUB_DEVICE_DRIFT_COMPENSATION_QUALITY` | `u32` | Read/Write | Yes | — |
+
+### Sub-tap properties
+
+For the IDs in `AGGREGATE_SUB_TAP_LIST`.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `SUB_TAP_EXTRA_LATENCY` | `f64` | Read/Write | Yes | — |
+| `SUB_TAP_DRIFT_COMPENSATION` | `bool` | Read/Write | Yes | — |
+| `SUB_TAP_DRIFT_COMPENSATION_QUALITY` | `u32` | Read/Write | Yes | — |
+
+### Box properties
+
+For the IDs in `SYSTEM_BOX_LIST`.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `BOX_UID` | `String` | Read | No | — |
+| `BOX_TRANSPORT_TYPE` | `TransportType` | Read | No | — |
+| `BOX_HAS_AUDIO` | `bool` | Read | No | — |
+| `BOX_HAS_VIDEO` | `bool` | Read | No | — |
+| `BOX_HAS_MIDI` | `bool` | Read | No | — |
+| `BOX_IS_PROTECTED` | `bool` | Read | No | — |
+| `BOX_ACQUIRED` | `bool` | Read/Write | Yes | — |
+| `BOX_ACQUISITION_FAILED` | `i32` | Read | Yes | — |
+| `BOX_DEVICE_LIST` | `Vec<u32>` | Read | Yes | — |
+| `BOX_CLOCK_DEVICE_LIST` | `Vec<u32>` | Read | Yes | — |
+
+### Clock device properties
+
+For the IDs in `SYSTEM_CLOCK_DEVICE_LIST`.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `CLOCK_UID` | `String` | Read | No | — |
+| `CLOCK_TRANSPORT_TYPE` | `TransportType` | Read | No | — |
+| `CLOCK_DOMAIN` | `u32` | Read | Yes | — |
+| `CLOCK_IS_ALIVE` | `bool` | Read | Yes | — |
+| `CLOCK_IS_RUNNING` | `bool` | Read | Yes | — |
+| `CLOCK_LATENCY` | `u32` | Read | Yes | — |
+| `CLOCK_CONTROL_LIST` | `Vec<u32>` | Read | Yes | — |
+| `CLOCK_NOMINAL_SAMPLE_RATE` | `f64` | Read/Write | Yes | — |
+| `CLOCK_AVAILABLE_SAMPLE_RATES` | `Vec<SampleRateRange>` | Read | Yes | — |
+
+### Plug-in properties
+
+For the IDs in `SYSTEM_PLUGIN_LIST`. Reading `PLUGIN_CREATE_AGGREGATE_DEVICE` creates the device.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `PLUGIN_BUNDLE_ID` | `String` | Read | No | — |
+| `PLUGIN_DEVICE_LIST` | `Vec<u32>` | Read | Yes | — |
+| `PLUGIN_TRANSLATE_UID_TO_DEVICE` | `u32` | Read | No | qualifier: `String` |
+| `PLUGIN_BOX_LIST` | `Vec<u32>` | Read | Yes | — |
+| `PLUGIN_TRANSLATE_UID_TO_BOX` | `u32` | Read | No | qualifier: `String` |
+| `PLUGIN_CLOCK_DEVICE_LIST` | `Vec<u32>` | Read | Yes | — |
+| `PLUGIN_TRANSLATE_UID_TO_CLOCK_DEVICE` | `u32` | Read | No | qualifier: `String` |
+| `PLUGIN_RESOURCE_BUNDLE` | `String` | Read | No | — |
+| `PLUGIN_CREATE_AGGREGATE_DEVICE` | `u32` | Read | No | qualifier: `PropertyList` |
+| `PLUGIN_DESTROY_AGGREGATE_DEVICE` | `u32` | Read | No | translate |
+
+### Transport manager properties
+
+For the IDs in `SYSTEM_TRANSPORT_MANAGER_LIST`. Reading `TRANSPORT_MANAGER_CREATE_END_POINT_DEVICE` creates the device.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `TRANSPORT_MANAGER_END_POINT_LIST` | `Vec<u32>` | Read | Yes | — |
+| `TRANSPORT_MANAGER_TRANSLATE_UID_TO_END_POINT` | `u32` | Read | No | qualifier: `String` |
+| `TRANSPORT_MANAGER_TRANSPORT_TYPE` | `TransportType` | Read | No | — |
+| `TRANSPORT_MANAGER_CREATE_END_POINT_DEVICE` | `u32` | Read | No | qualifier: `PropertyList` |
+| `TRANSPORT_MANAGER_DESTROY_END_POINT_DEVICE` | `u32` | Read | No | translate |
+
+### Control properties
+
+For the IDs in `DEVICE_CONTROL_LIST` and `CLOCK_CONTROL_LIST`. Each control only has the properties of its own kind, plus the `CONTROL_*` ones.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `CONTROL_SCOPE` | `Scope` | Read | No | — |
+| `CONTROL_ELEMENT` | `u32` | Read | No | — |
+| `CONTROL_VARIANT` | `u32` | Read | No | deprecated |
+| `SLIDER_CONTROL_VALUE` | `u32` | Read/Write | Yes | — |
+| `SLIDER_CONTROL_RANGE` | `SliderRange` | Read | No | — |
+| `LEVEL_CONTROL_SCALAR` | `f32` | Read/Write | Yes | — |
+| `LEVEL_CONTROL_DECIBELS` | `f32` | Read/Write | Yes | — |
+| `LEVEL_CONTROL_RANGE_DECIBELS` | `DBRange` | Read | No | — |
+| `LEVEL_CONTROL_SCALAR_TO_DECIBELS` | `f32` | Read | No | translate |
+| `LEVEL_CONTROL_DECIBELS_TO_SCALAR` | `f32` | Read | No | translate |
+| `LEVEL_CONTROL_TRANSFER_FUNCTION` | `VolumeTransferFunction` | Read/Write | Yes | deprecated |
+| `BOOLEAN_CONTROL_VALUE` | `bool` | Read/Write | Yes | — |
+| `SELECTOR_CONTROL_CURRENT_ITEM` | `Vec<u32>` | Read/Write | Yes | — |
+| `SELECTOR_CONTROL_AVAILABLE_ITEMS` | `Vec<u32>` | Read | Yes | — |
+| `SELECTOR_CONTROL_ITEM_NAME` | `String` | Read | No | qualifier: `u32` |
+| `SELECTOR_CONTROL_ITEM_KIND` | `u32` | Read | No | qualifier: `u32` |
+| `STEREO_PAN_CONTROL_VALUE` | `f32` | Read/Write | Yes | — |
+| `STEREO_PAN_CONTROL_CHANNELS` | `ChannelPair` | Read | No | — |
 
 ## Error handling
 
