@@ -124,6 +124,21 @@ pub struct RegisteredBuffer {
     pub data: *mut c_void,
 }
 
+impl RegisteredBuffer {
+    /// A buffer of `channels` interleaved channels, made of the `size` bytes at
+    /// `data`
+    ///
+    /// The memory isn't used until it's in a list: see
+    /// [`RegisteredBufferList::new`]
+    pub fn new(channels: u32, size: u32, data: *mut c_void) -> Self {
+        Self {
+            channels,
+            size,
+            data,
+        }
+    }
+}
+
 impl RegisteredBufferList {
     /// A list with one buffer for each of the device's streams
     ///
@@ -158,7 +173,9 @@ pub(crate) fn read_registered_buffer_list(
 ) -> Result<RegisteredBufferList, CoreAudioError> {
     let count = read_u32(bytes)? as usize;
     let buffers = bytes[offset_of!(AudioBufferList, mBuffers).min(bytes.len())..]
-        .chunks_exact(size_of::<RawBuffer>())
+        .as_chunks::<{ size_of::<RawBuffer>() }>()
+        .0
+        .iter()
         .take(count)
         .map(|chunk| {
             let raw: RawBuffer = unsafe { read_struct(chunk) }?;

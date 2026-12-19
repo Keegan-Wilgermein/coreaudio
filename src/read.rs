@@ -11,15 +11,16 @@ use crate::{
     workgroup::OSWorkgroup,
 };
 use core_foundation::{
-    array::{CFArray, CFArrayRef},
+    ConcreteCFType,
+    array::CFArray,
     base::{CFType, CFTypeRef, TCFType},
     boolean::CFBoolean,
     data::CFData,
     date::CFDate,
     dictionary::CFDictionary,
     number::{CFNumber, CFNumberIsFloatType},
-    string::{CFString, CFStringRef},
-    url::{CFURL, CFURLRef},
+    string::CFString,
+    url::CFURL,
 };
 use objc2_core_audio::{
     AudioObjectID, AudioObjectPropertyAddress, AudioServerPlugInCustomPropertyInfo,
@@ -35,82 +36,54 @@ pub(crate) fn read_channel_layout(bytes: &[u8]) -> Result<ChannelLayout, CoreAud
     ChannelLayout::from_bytes(bytes)
 }
 
+/// The first `N` bytes of `bytes`, or an error of `kind` if there are fewer
+fn leading<const N: usize>(bytes: &[u8], kind: ErrorKind) -> Result<[u8; N], CoreAudioError> {
+    bytes
+        .first_chunk()
+        .copied()
+        .ok_or_else(|| CoreAudioError::from_error_kind(kind))
+}
+
 /// Reads a `CFStringRef` from `bytes` and converts it to a Rust `String`
 ///
 /// CoreAudio hands the caller ownership of the string, so it is released here
 pub(crate) fn read_string(bytes: &[u8]) -> Result<String, CoreAudioError> {
-    if bytes.len() != size_of::<CFStringRef>() {
-        return Err(CoreAudioError::from_error_kind(
-            ErrorKind::CFStringConversion,
-        ));
-    }
-
-    let ptr = usize::from_ne_bytes(
-        bytes[..size_of::<usize>()]
-            .try_into()
-            .map_err(|_| CoreAudioError::from_error_kind(ErrorKind::CFStringConversion))?,
-    ) as CFStringRef;
-
-    if ptr.is_null() {
-        return Err(CoreAudioError::from_error_kind(
-            ErrorKind::CFStringConversion,
-        ));
-    }
-
-    let cf_string = unsafe { CFString::wrap_under_create_rule(ptr) };
-    Ok(cf_string.to_string())
+    read_cf_pointer(bytes)
+        .and_then(|pointer| unsafe { take_string(pointer) })
+        .ok_or_else(|| CoreAudioError::from_error_kind(ErrorKind::CFStringConversion))
 }
 
 /// Reads a `u32` from `bytes` and returns `true` if it is non-zero
 pub(crate) fn read_bool(bytes: &[u8]) -> Result<bool, CoreAudioError> {
-    let value = u32::from_ne_bytes(match bytes[..4].try_into() {
-        Ok(value) => value,
-        Err(_) => return Err(CoreAudioError::from_error_kind(ErrorKind::BoolConversion)),
-    }) != 0;
+    let value = u32::from_ne_bytes(leading(bytes, ErrorKind::BoolConversion)?) != 0;
 
     Ok(value)
 }
 
 /// Reads an `f64` from `bytes` in native byte order
 pub(crate) fn read_f64(bytes: &[u8]) -> Result<f64, CoreAudioError> {
-    let value = f64::from_ne_bytes(match bytes[..8].try_into() {
-        Ok(value) => value,
-        Err(_) => return Err(CoreAudioError::from_error_kind(ErrorKind::FPConversion)),
-    });
+    let value = f64::from_ne_bytes(leading(bytes, ErrorKind::FPConversion)?);
 
     Ok(value)
 }
 
 /// Reads a `u32` from `bytes` in native byte order
 pub(crate) fn read_u32(bytes: &[u8]) -> Result<u32, CoreAudioError> {
-    let value = u32::from_ne_bytes(match bytes[..4].try_into() {
-        Ok(value) => value,
-        Err(_) => return Err(CoreAudioError::from_error_kind(ErrorKind::U32Conversion)),
-    });
+    let value = u32::from_ne_bytes(leading(bytes, ErrorKind::U32Conversion)?);
 
     Ok(value)
 }
 
 /// Reads an `i32` from `bytes` in native byte order
 pub(crate) fn read_i32(bytes: &[u8]) -> Result<i32, CoreAudioError> {
-    let value = i32::from_ne_bytes(match bytes[..4].try_into() {
-        Ok(value) => value,
-        Err(_) => return Err(CoreAudioError::from_error_kind(ErrorKind::I32Conversion)),
-    });
+    let value = i32::from_ne_bytes(leading(bytes, ErrorKind::I32Conversion)?);
 
     Ok(value)
 }
 
 /// Reads a single `AudioObjectID` (`u32`) from `bytes`
 pub(crate) fn read_audio_object_id(bytes: &[u8]) -> Result<AudioObjectID, CoreAudioError> {
-    let value = u32::from_ne_bytes(match bytes[..4].try_into() {
-        Ok(value) => value,
-        Err(_) => {
-            return Err(CoreAudioError::from_error_kind(
-                ErrorKind::AudioObjectIdConversion,
-            ));
-        }
-    });
+    let value = u32::from_ne_bytes(leading(bytes, ErrorKind::AudioObjectIdConversion)?);
 
     Ok(value)
 }
@@ -202,10 +175,7 @@ pub(crate) fn read_vec_stream_ranged_description(
 
 /// Reads an `f32` from `bytes` in native byte order
 pub(crate) fn read_f32(bytes: &[u8]) -> Result<f32, CoreAudioError> {
-    let value = f32::from_ne_bytes(match bytes[..4].try_into() {
-        Ok(value) => value,
-        Err(_) => return Err(CoreAudioError::from_error_kind(ErrorKind::FPConversion)),
-    });
+    let value = f32::from_ne_bytes(leading(bytes, ErrorKind::FPConversion)?);
 
     Ok(value)
 }
@@ -313,11 +283,9 @@ pub(crate) fn read_cf_pointer(bytes: &[u8]) -> Option<usize> {
 ///
 /// CoreAudio hands the caller ownership of the URL, so it is released here
 pub(crate) fn read_path(bytes: &[u8]) -> Result<PathBuf, CoreAudioError> {
-    let pointer = read_cf_pointer(bytes)
-        .ok_or_else(|| CoreAudioError::from_error_kind(ErrorKind::CFStringConversion))?;
-
-    let url = unsafe { CFURL::wrap_under_create_rule(pointer as CFURLRef) };
-    url.to_path()
+    read_cf_pointer(bytes)
+        .and_then(|pointer| unsafe { take_object::<CFURL>(pointer) })
+        .and_then(|url| url.to_path())
         .ok_or_else(|| CoreAudioError::from_error_kind(ErrorKind::CFStringConversion))
 }
 
@@ -326,12 +294,15 @@ pub(crate) fn read_path(bytes: &[u8]) -> Result<PathBuf, CoreAudioError> {
 ///
 /// CoreAudio hands the caller ownership of the array, so it is released here
 pub(crate) fn read_vec_string(bytes: &[u8]) -> Result<Vec<String>, CoreAudioError> {
-    let pointer = read_cf_pointer(bytes)
-        .ok_or_else(|| CoreAudioError::from_error_kind(ErrorKind::CFStringConversion))?;
-
-    let array: CFArray<CFString> =
-        unsafe { CFArray::wrap_under_create_rule(pointer as CFArrayRef) };
-    Ok(array.iter().map(|string| string.to_string()).collect())
+    read_cf_pointer(bytes)
+        .and_then(|pointer| unsafe { take_object::<CFArray>(pointer) })
+        .and_then(|array| {
+            array
+                .iter()
+                .map(|string| unsafe { copy_string(*string as usize) })
+                .collect()
+        })
+        .ok_or_else(|| CoreAudioError::from_error_kind(ErrorKind::CFStringConversion))
 }
 
 /// Reads an `AudioBufferList` from `bytes` and returns the channel count of
@@ -527,10 +498,42 @@ pub(crate) fn read_vec_stream_description(
 
 // ---- CoreFoundation objects ------------
 
-/// Takes over a reference to a string, or returns `None` if it's null
-pub(crate) unsafe fn take_string(pointer: usize) -> Option<String> {
+/// Takes over a reference to an object, or returns `None` if it's null or isn't
+/// a `T`
+///
+/// An object of another type isn't what the property is meant to return, so
+/// there's no telling who owns it, and it's left alone
+///
+/// # Safety
+/// `pointer` must be null or point to an object, and the caller gives up its
+/// reference if it's a `T`
+pub(crate) unsafe fn take_object<T: ConcreteCFType>(pointer: usize) -> Option<T> {
+    let object = unsafe { copy_object(pointer) }?;
+    // Balances the reference that was handed over, as `object` has its own
+    drop(unsafe { CFType::wrap_under_create_rule(pointer as CFTypeRef) });
+    Some(object)
+}
+
+/// Adds a reference to an object, or returns `None` if it's null or isn't a `T`
+///
+/// # Safety
+/// `pointer` must be null or point to an object
+pub(crate) unsafe fn copy_object<T: ConcreteCFType>(pointer: usize) -> Option<T> {
     (pointer != 0)
-        .then(|| unsafe { CFString::wrap_under_create_rule(pointer as CFStringRef) }.to_string())
+        .then(|| unsafe { CFType::wrap_under_get_rule(pointer as CFTypeRef) })?
+        .downcast_into()
+}
+
+/// Takes over a reference to a string, or returns `None` if it's null or isn't
+/// one
+pub(crate) unsafe fn take_string(pointer: usize) -> Option<String> {
+    unsafe { take_object::<CFString>(pointer) }.map(|string| string.to_string())
+}
+
+/// Copies a string without releasing it, or returns `None` if it's null or isn't
+/// one
+pub(crate) unsafe fn copy_string(pointer: usize) -> Option<String> {
+    unsafe { copy_object::<CFString>(pointer) }.map(|string| string.to_string())
 }
 
 /// Reads a null-terminated string from `bytes`
@@ -646,9 +649,11 @@ pub(crate) fn read_io_proc_stream_usage(bytes: &[u8]) -> Result<IOProcStreamUsag
     let proc: usize = unsafe { read_struct(bytes) }?;
     let count = read_u32(bytes.get(8..12).ok_or_else(bad_data)?)? as usize;
     let streams = bytes[12..]
-        .chunks_exact(size_of::<u32>())
+        .as_chunks::<{ size_of::<u32>() }>()
+        .0
+        .iter()
         .take(count)
-        .map(read_bool)
+        .map(|chunk| read_bool(chunk))
         .collect::<Result<_, _>>()?;
     Ok(IOProcStreamUsage::from_raw(proc, streams))
 }
@@ -661,6 +666,42 @@ mod tests {
         collections::BTreeMap,
         time::{Duration, SystemTime},
     };
+
+    /// Data that's too short is an error rather than a panic
+    #[test]
+    fn short_data() {
+        for length in 0..4 {
+            let bytes = vec![0; length];
+            assert!(read_u32(&bytes).is_err());
+            assert!(read_i32(&bytes).is_err());
+            assert!(read_f32(&bytes).is_err());
+            assert!(read_bool(&bytes).is_err());
+            assert!(read_audio_object_id(&bytes).is_err());
+            assert!(read_buffer_list_channels(&bytes).is_err());
+        }
+        assert!(read_f64(&[0; 7]).is_err());
+    }
+
+    /// An object of the wrong type is an error, and isn't released
+    #[test]
+    fn wrong_object() {
+        let number = CFNumber::from(5_000_000_000_i64);
+        let bytes = (number.as_CFTypeRef() as usize).to_ne_bytes();
+        let count = number.retain_count();
+
+        assert!(read_string(&bytes).is_err());
+        assert!(read_path(&bytes).is_err());
+        assert!(read_vec_string(&bytes).is_err());
+        assert_eq!(number.retain_count(), count);
+
+        // The right type is released
+        let string = CFString::new("a string too long to fit inside of a pointer");
+        let bytes = (string.as_CFTypeRef() as usize).to_ne_bytes();
+        std::mem::forget(string.clone());
+        let count = string.retain_count();
+        assert_eq!(read_string(&bytes).unwrap(), string.to_string());
+        assert_eq!(string.retain_count(), count - 1);
+    }
 
     /// Every kind of property list value survives being built into
     /// CoreFoundation objects and read back

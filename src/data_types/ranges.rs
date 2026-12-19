@@ -43,9 +43,17 @@ impl BufferFrameSizeRange {
     pub fn valid_sizes(&self) -> Vec<u32> {
         let mut size = self.min.next_power_of_two();
         let mut sizes = Vec::new();
+
         while size <= self.max {
             sizes.push(size);
-            size *= 2;
+            size = size.wrapping_mul(2);
+
+            // Returns early if the next size wrapped
+            if let Some(last) = sizes.last()
+                && size < *last
+            {
+                return sizes;
+            }
         }
         sizes
     }

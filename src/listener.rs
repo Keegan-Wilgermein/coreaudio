@@ -28,7 +28,7 @@ use crate::{
     errors::{CoreAudioError, ErrorKind, OSStatusCheck},
     object::get_property_internal,
     property::{NoExtra, Property, Qualifier, ReadWrite, Silent},
-    read::{read_bytes, read_custom},
+    read::read_custom,
 };
 #[cfg(feature = "audio-units")]
 use crate::{
@@ -46,11 +46,14 @@ use objc2_core_audio::{
 };
 use std::ptr::NonNull;
 #[cfg(feature = "audio-units")]
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 use std::{
     ffi::c_void,
     marker::PhantomData,
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     time::Duration,
 };
 
@@ -93,22 +96,37 @@ enum Source {
 
 impl Change {
     /// Reads the property's new value
-    fn read<T>(
-        self,
-        size: PropertySize,
-        read: fn(&[u8]) -> Result<T, CoreAudioError>,
-    ) -> Result<T, CoreAudioError> {
+    fn read<T>(self, reader: &Reader<T>) -> Result<T, CoreAudioError> {
         match self.source {
             Source::Object(id) => {
-                let property: Property<T, Global, ReadWrite, Silent, NoExtra> =
-                    Property::new(self.address, size, read, |_| {
+                let mut property: Property<T, Global, ReadWrite, Silent, NoExtra> =
+                    Property::new(self.address, reader.size, reader.read, |_| {
                         // Never written to: the callback only reads
                         Qualifier::from_bytes(Vec::new())
                     });
+                property.qualifier = reader.qualifier.clone();
                 get_property_internal(id, property)
             }
+            // Units have no qualifiers
             #[cfg(feature = "audio-units")]
-            Source::Unit(unit) => read_unit_property(unit, self.address, size, read),
+            Source::Unit(unit) => read_unit_property(unit, self.address, reader.size, reader.read),
+        }
+    }
+}
+
+/// How to read the new value of a property, apart from its address
+struct Reader<T> {
+    size: PropertySize,
+    read: fn(&[u8]) -> Result<T, CoreAudioError>,
+    qualifier: Option<Qualifier>,
+}
+
+impl<T> Reader<T> {
+    fn new<D, A, L, E>(property: Property<T, D, A, L, E>) -> Self {
+        Self {
+            size: property.size,
+            read: property.read,
+            qualifier: property.qualifier,
         }
     }
 }
@@ -121,8 +139,8 @@ enum Registration {
     Object {
         id: AudioObjectID,
         address: AudioObjectPropertyAddress,
-        /// Boxed again, so that it has a thin pointer to pass to the C callback
-        notify: *mut Notify,
+        /// What the C callback gets a pointer to
+        notify: Arc<Notify>,
     },
     #[cfg(feature = "audio-units")]
     Unit {
@@ -131,11 +149,6 @@ enum Registration {
         notify: Arc<UnitNotify>,
     },
 }
-
-// The raw pointer is owned by the registration and only freed on drop, and the
-// closure it points to is `Send + Sync`
-unsafe impl Send for Registration {}
-unsafe impl Sync for Registration {}
 
 #[cfg(feature = "audio-units")]
 /// What a unit's C callback gets a pointer to
@@ -165,22 +178,16 @@ impl Registration {
 
         match target {
             Target::Object(id) => {
-                let notify = Box::into_raw(Box::new(notify));
+                let notify = Arc::new(notify);
 
-                let status = unsafe {
+                unsafe {
                     AudioObjectAddPropertyListener(
                         id,
                         NonNull::from(&address),
                         Some(object_callback),
-                        notify as *mut c_void,
+                        Arc::as_ptr(&notify) as *mut c_void,
                     )
-                    .check()
-                };
-
-                if let Err(error) = status {
-                    // Never registered, so nothing else holds the pointer
-                    drop(unsafe { Box::from_raw(notify) });
-                    return Err(error);
+                    .check()?;
                 }
 
                 Ok(Self::Object {
@@ -225,13 +232,15 @@ impl Drop for Registration {
                 address,
                 notify,
             } => unsafe {
+                // Waits for a callback that's running on another thread
+                // One on this thread is what's removing the listener, and holds
+                // on to the closure itself
                 AudioObjectRemovePropertyListener(
                     *id,
                     NonNull::from(&*address),
                     Some(object_callback),
-                    *notify as *mut c_void,
+                    Arc::as_ptr(notify) as *mut c_void,
                 );
-                drop(Box::from_raw(*notify));
             },
             #[cfg(feature = "audio-units")]
             Self::Unit { unit, notify } => {
@@ -274,22 +283,21 @@ pub struct PropertyListener<T, D, A> {
 impl<T, D, A> PropertyListener<T, D, A> {
     /// Registers a property listener on `target`
     ///
-    /// `read` is the deserialisation function taken from the `Property` constant
-    /// and is called inside the CoreAudio callback each time the property changes
-    pub(crate) fn try_new(
+    /// The property is read inside the CoreAudio callback each time it changes
+    pub(crate) fn try_new<L, E>(
         target: impl Into<Target>,
-        size: PropertySize,
-        address: AudioObjectPropertyAddress,
-        read: fn(&[u8]) -> Result<T, CoreAudioError>,
+        property: Property<T, D, A, L, E>,
     ) -> Result<Self, CoreAudioError>
     where
         T: Send + 'static,
     {
         let (sender, receiver) = mpsc::channel::<T>();
+        let address = property.address;
+        let reader = Reader::new(property);
 
         let registration = Registration::try_new(target.into(), address, move |change| {
             // The receiver only goes away along with the listener
-            if let Ok(value) = change.read(size, read) {
+            if let Ok(value) = change.read(&reader) {
                 let _ = sender.send(value);
             }
         })?;
@@ -466,6 +474,7 @@ type PropertyOf<T, D, A> = fn() -> (T, D, A);
 /// It gets the property's new value, or the error reading it, so a failing
 /// property is seen rather than silently skipped
 /// Keep it short: hand the value on to wherever the work happens
+/// It can drop its own listener, such as to only hear the first change
 ///
 /// Unlike [`PropertyListener`] this holds no channel, so nothing has to block
 /// a thread waiting for changes, and it can be moved between threads
@@ -482,19 +491,19 @@ pub struct CallbackListener<T, D, A> {
 impl<T, D, A> CallbackListener<T, D, A> {
     /// Registers a property listener on `target` that calls `sink` on every
     /// change
-    pub(crate) fn try_new<S>(
+    pub(crate) fn try_new<L, E, S>(
         target: impl Into<Target>,
-        size: PropertySize,
-        address: AudioObjectPropertyAddress,
-        read: fn(&[u8]) -> Result<T, CoreAudioError>,
+        property: Property<T, D, A, L, E>,
         sink: S,
     ) -> Result<Self, CoreAudioError>
     where
         T: 'static,
         S: Fn(Result<T, CoreAudioError>) + Send + Sync + 'static,
     {
+        let address = property.address;
+        let reader = Reader::new(property);
         let registration = Registration::try_new(target.into(), address, move |change| {
-            sink(change.read(size, read))
+            sink(change.read(&reader))
         })?;
 
         Ok(Self {
@@ -525,11 +534,11 @@ pub struct CustomCallbackListener {
 }
 
 impl CustomCallbackListener {
-    /// Registers a listener for the custom property at `address` that decodes
-    /// each new value as `data_type` and calls `sink` with it
-    pub(crate) fn try_new<S>(
+    /// Registers a listener for a custom property that decodes each new value
+    /// as `data_type` and calls `sink` with it
+    pub(crate) fn try_new<L, E, S>(
         id: AudioObjectID,
-        address: AudioObjectPropertyAddress,
+        property: Property<Vec<u8>, Global, ReadWrite, L, E>,
         data_type: CustomPropertyDataType,
         sink: S,
     ) -> Result<Self, CoreAudioError>
@@ -538,9 +547,7 @@ impl CustomCallbackListener {
     {
         let listener = CallbackListener::try_new(
             id,
-            PropertySize::Unknown,
-            address,
-            read_bytes,
+            property,
             move |bytes: Result<Vec<u8>, CoreAudioError>| {
                 sink(bytes.and_then(|bytes| read_custom(data_type, &bytes)))
             },
@@ -572,7 +579,13 @@ unsafe extern "C-unwind" fn object_callback(
     address: NonNull<AudioObjectPropertyAddress>,
     client_data: *mut c_void,
 ) -> OSStatus {
-    let notify = unsafe { &*(client_data as *const Notify) };
+    // Holds on to the closure, in case it removes its own listener
+    let notify: Arc<Notify> = unsafe {
+        let pointer = client_data as *const Notify;
+        Arc::increment_strong_count(pointer);
+        Arc::from_raw(pointer)
+    };
+
     notify(Change {
         source: Source::Object(id),
         address: unsafe { *address.as_ptr() },

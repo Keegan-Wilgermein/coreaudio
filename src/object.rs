@@ -21,9 +21,10 @@ use crate::{
     property::{
         BOX_CLOCK_DEVICE_LIST, BOX_DEVICE_LIST, CLOCK_CONTROL_LIST, DEVICE_CONTROL_LIST,
         DEVICE_INPUT_STREAMS, DEVICE_OUTPUT_STREAMS, NoExtra, PLUGIN_BOX_LIST,
-        PLUGIN_CLOCK_DEVICE_LIST, PLUGIN_DEVICE_LIST, Property, ReadWrite, SYSTEM_BOX_LIST,
-        SYSTEM_CLOCK_DEVICE_LIST, SYSTEM_DEFAULT_INPUT, SYSTEM_DEFAULT_OUTPUT, SYSTEM_DEVICES,
-        SYSTEM_PLUGIN_LIST, SYSTEM_PROCESS_OBJECT_LIST, SYSTEM_TRANSPORT_MANAGER_LIST, Silent,
+        PLUGIN_CLOCK_DEVICE_LIST, PLUGIN_DEVICE_LIST, Property, Qualifier, ReadWrite,
+        SYSTEM_BOX_LIST, SYSTEM_CLOCK_DEVICE_LIST, SYSTEM_DEFAULT_INPUT, SYSTEM_DEFAULT_OUTPUT,
+        SYSTEM_DEVICES, SYSTEM_PLUGIN_LIST, SYSTEM_PROCESS_OBJECT_LIST,
+        SYSTEM_TRANSPORT_MANAGER_LIST, Silent,
     },
     read::{read_bytes, read_custom},
     traits::{
@@ -201,8 +202,13 @@ impl<C: Object> AudioObject<C> {
         D: ObjectCompatibleWith<C>,
         E: HasAllData,
     {
-        let buffer = (property.encode)(value).bytes;
-        read_property_internal(self.id, property, buffer)
+        // The owner is kept alive until the result has been read, since the
+        // bytes may point into it
+        let Qualifier {
+            bytes,
+            owner: _owner,
+        } = (property.encode)(value);
+        read_property_internal(self.id, property, bytes)
     }
 
     /// Returns the size in bytes of a property's data
@@ -312,7 +318,7 @@ impl<C: Object> AudioObject<C> {
         S: Fn(Result<CustomValue, CoreAudioError>) + Send + Sync + 'static,
     {
         let property = custom_property(info, scope, element, None)?;
-        CustomCallbackListener::try_new(self.id, property.address, info.property_data_type(), sink)
+        CustomCallbackListener::try_new(self.id, property, info.property_data_type(), sink)
     }
 
     /// Reads a custom property whose data starts as `value` and comes back
@@ -375,7 +381,7 @@ impl<C: Object> AudioObject<C> {
         L: CanListen,
         E: HasAllData,
     {
-        PropertyListener::try_new(self.id, property.size, property.address, property.read)
+        PropertyListener::try_new(self.id, property)
     }
 
     /// Registers a listener that only reports that a property changed
@@ -424,13 +430,7 @@ impl<C: Object> AudioObject<C> {
         E: HasAllData,
         S: Fn(Result<V, CoreAudioError>) + Send + Sync + 'static,
     {
-        CallbackListener::try_new(
-            self.id,
-            property.size,
-            property.address,
-            property.read,
-            sink,
-        )
+        CallbackListener::try_new(self.id, property, sink)
     }
 
     /// Forcefully sets the property's value
@@ -503,8 +503,8 @@ impl<C: Object> AudioObject<C> {
     /// can't misbehave, but it may never fire
     /// It's up to the caller to know the property really does notify
     ///
-    /// The listener reads the property with no qualifier data, so
-    /// properties that need a qualifier will fail to read
+    /// A property that needs a qualifier will fail to read if it
+    /// wasn't given one
     /// Use [`force_add_listener_with`](Self::force_add_listener_with) to see
     /// those errors
     ///
@@ -516,7 +516,7 @@ impl<C: Object> AudioObject<C> {
     where
         V: Send + 'static,
     {
-        PropertyListener::try_new(self.id, property.size, property.address, property.read)
+        PropertyListener::try_new(self.id, property)
     }
 
     /// Forcefully registers a listener for a property that calls `sink` on each change
@@ -535,13 +535,7 @@ impl<C: Object> AudioObject<C> {
         V: 'static,
         S: Fn(Result<V, CoreAudioError>) + Send + Sync + 'static,
     {
-        CallbackListener::try_new(
-            self.id,
-            property.size,
-            property.address,
-            property.read,
-            sink,
-        )
+        CallbackListener::try_new(self.id, property, sink)
     }
 }
 

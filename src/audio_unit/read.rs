@@ -4,13 +4,7 @@
 
 use super::{RenderContextObserver, UnitFunctionPointer, encode::*};
 use crate::{data_types::*, errors::CoreAudioError, raw::FromRaw, read::*};
-use core_foundation::{
-    array::{CFArray, CFArrayRef},
-    base::TCFType,
-    data::{CFData, CFDataRef},
-    string::{CFString, CFStringRef},
-    url::{CFURL, CFURLRef},
-};
+use core_foundation::{array::CFArray, data::CFData, url::CFURL};
 use objc2_audio_toolbox::{
     AUChannelInfo, AUDependentParameter, AUParameterMIDIMapping,
     AUVoiceIOOtherAudioDuckingConfiguration, AudioComponentDescription,
@@ -266,7 +260,9 @@ pub(crate) fn read_vec_unit_parameter(bytes: &[u8]) -> Result<Vec<UnitParameter>
         return Err(bad_data());
     }
     bytes
-        .chunks_exact(size_of::<AudioUnitParameter>())
+        .as_chunks::<{ size_of::<AudioUnitParameter>() }>()
+        .0
+        .iter()
         .map(|chunk| {
             let raw: AudioUnitParameter = unsafe { read_struct(chunk) }?;
             Ok(UnitParameter {
@@ -285,7 +281,9 @@ pub(crate) fn read_vec_distance_attenuation(
 ) -> Result<Vec<DistanceAttenuation>, CoreAudioError> {
     let count = read_u32(bytes)? as usize;
     bytes[size_of::<u32>()..]
-        .chunks_exact(size_of::<[f32; 2]>())
+        .as_chunks::<{ size_of::<[f32; 2]>() }>()
+        .0
+        .iter()
         .take(count)
         .map(|chunk| {
             let [distance, gain]: [f32; 2] = unsafe { read_struct(chunk) }?;
@@ -294,27 +292,28 @@ pub(crate) fn read_vec_distance_attenuation(
         .collect()
 }
 
-/// Copies a string without releasing it, or returns `None` if it's null
-unsafe fn copy_string(pointer: usize) -> Option<String> {
-    (pointer != 0)
-        .then(|| unsafe { CFString::wrap_under_get_rule(pointer as CFStringRef) }.to_string())
-}
-
-/// Reads a `CFDataRef` from `bytes` and copies what it holds
+/// Reads a `CFDataRef` from `bytes` and copies what it holds, or returns `None`
+/// if it's null
 ///
 /// CoreAudio hands the caller ownership of the data, so it is released here
-pub(crate) fn read_data(bytes: &[u8]) -> Result<Vec<u8>, CoreAudioError> {
-    let pointer = read_cf_pointer(bytes).ok_or_else(bad_data)?;
-    Ok(unsafe { CFData::wrap_under_create_rule(pointer as CFDataRef) }.to_vec())
+pub(crate) fn read_optional_data(bytes: &[u8]) -> Result<Option<Vec<u8>>, CoreAudioError> {
+    let pointer: usize = unsafe { read_struct(bytes) }?;
+    if pointer == 0 {
+        return Ok(None);
+    }
+    unsafe { take_object::<CFData>(pointer) }
+        .map(|data| Some(data.to_vec()))
+        .ok_or_else(bad_data)
 }
 
 /// Reads a `CFURLRef` from `bytes` and returns it as text
 ///
 /// CoreAudio hands the caller ownership of the URL, so it is released here
 pub(crate) fn read_url(bytes: &[u8]) -> Result<String, CoreAudioError> {
-    let pointer = read_cf_pointer(bytes).ok_or_else(bad_data)?;
-    let url = unsafe { CFURL::wrap_under_create_rule(pointer as CFURLRef) };
-    Ok(url.get_string().to_string())
+    read_cf_pointer(bytes)
+        .and_then(|pointer| unsafe { take_object::<CFURL>(pointer) })
+        .map(|url| url.get_string().to_string())
+        .ok_or_else(bad_data)
 }
 
 /// Reads an `AUPreset` from `bytes`
@@ -342,8 +341,9 @@ pub(crate) fn read_borrowed_unit_preset(bytes: &[u8]) -> Result<UnitPreset, Core
 /// The unit hands the caller ownership of the array, so it is released here
 /// The presets and their names belong to the unit
 pub(crate) fn read_vec_unit_preset(bytes: &[u8]) -> Result<Vec<UnitPreset>, CoreAudioError> {
-    let pointer = read_cf_pointer(bytes).ok_or_else(bad_data)?;
-    let array: CFArray = unsafe { CFArray::wrap_under_create_rule(pointer as CFArrayRef) };
+    let array = read_cf_pointer(bytes)
+        .and_then(|pointer| unsafe { take_object::<CFArray>(pointer) })
+        .ok_or_else(bad_data)?;
     Ok(array
         .iter()
         .filter(|preset| !preset.is_null())
@@ -443,7 +443,9 @@ pub(crate) fn read_unit_parameter_value(
 /// The unit hands the caller ownership of them all, so they are released here
 pub(crate) fn read_cocoa_view_info(bytes: &[u8]) -> Result<CocoaViewInfo, CoreAudioError> {
     let mut pointers = bytes
-        .chunks_exact(size_of::<usize>())
+        .as_chunks::<{ size_of::<usize>() }>()
+        .0
+        .iter()
         .map(|chunk| unsafe { read_struct::<usize>(chunk) });
 
     let bundle = pointers.next().ok_or_else(bad_data)??;

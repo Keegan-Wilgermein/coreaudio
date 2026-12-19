@@ -52,7 +52,7 @@ use crate::{
     object::Unit,
     property::{KeepAlive, Property, Qualifier},
     raw::{FromRaw, IntoRaw},
-    read::read_string,
+    read::{read_string, read_struct},
     traits::{CanListen, HasAllData, Readable, Writeable},
 };
 use buffers::is_deinterleaved_f32;
@@ -63,8 +63,9 @@ use objc2_audio_toolbox::{
     AudioComponentInstanceNew, AudioOutputUnitStart, AudioOutputUnitStop, AudioUnitConnection,
     AudioUnitGetParameter, AudioUnitGetProperty, AudioUnitGetPropertyInfo, AudioUnitInitialize,
     AudioUnitRender, AudioUnitRenderActionFlags, AudioUnitReset, AudioUnitSetParameter,
-    AudioUnitSetProperty, AudioUnitUninitialize, kAudioUnitProperty_StreamFormat,
-    kAudioUnitScope_Global, kAudioUnitScope_Output,
+    AudioUnitSetProperty, AudioUnitUninitialize, kAudioUnitProperty_MakeConnection,
+    kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global,
+    kAudioUnitScope_Output,
 };
 use objc2_core_audio::AudioObjectPropertyAddress;
 use objc2_core_audio_types::{AudioBuffer, AudioStreamBasicDescription};
@@ -72,7 +73,7 @@ use std::{
     ffi::c_void,
     ptr::{NonNull, null, null_mut},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -150,7 +151,8 @@ impl AudioComponent {
             instance: Arc::new(UnitInstance {
                 raw: instance,
                 kept: Mutex::new(Vec::new()),
-                feeds_another: AtomicBool::new(false),
+                connections: Mutex::new(Vec::new()),
+                started: AtomicBool::new(false),
             }),
         })
     }
@@ -169,8 +171,10 @@ pub(crate) struct UnitInstance {
     /// What the unit was given and may still use
     /// It holds the bytes too, since some properties keep a pointer to them
     kept: Mutex<Vec<Qualifier>>,
-    /// Whether another unit pulls from this one
-    feeds_another: AtomicBool,
+    /// The connections from this unit to others
+    connections: Mutex<Vec<Weak<ConnectedSource>>>,
+    /// Whether it was ever started, so that it may render by itself
+    started: AtomicBool,
 }
 
 // CoreAudio's entry points can be called from any thread, as hosts do to change
@@ -215,6 +219,37 @@ impl UnitInstance {
     fn kept(&self) -> MutexGuard<'_, Vec<Qualifier>> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// What feeds input `bus`
+    fn feeding(&self, bus: u32) -> Vec<Arc<dyn KeepAlive>> {
+        self.kept()
+            .iter()
+            .filter_map(|value| value.owner.clone())
+            .filter(|owner| owner.feeds(bus))
+            .collect()
+    }
+
+    /// Whether another unit may pull from this one
+    fn feeds_another(&self) -> bool {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        connections.retain(|connection| {
+            connection
+                .upgrade()
+                .is_some_and(|connection| !connection.finished())
+        });
+        !connections.is_empty()
+    }
+
+    /// Whether nothing can be rendering the unit while it's borrowed
+    ///
+    /// [`AudioUnit::render`] borrows it mutably, which leaves the unit itself
+    /// and the ones it feeds
+    fn is_idle(&self) -> bool {
+        !self.started.load(Ordering::Acquire) && !self.feeds_another()
+    }
 }
 
 /// Whether a unit has no more use for a value
@@ -227,7 +262,7 @@ fn is_finished(value: &Qualifier) -> bool {
 /// The thread that says so may still be inside CoreAudio, reading the same
 /// memory, so it's only past after a while
 #[derive(Debug, Default)]
-pub(crate) struct Finished(OnceLock<Instant>);
+pub(crate) struct Finished(OnceLock<Option<Instant>>);
 
 impl Finished {
     /// Far longer than a render cycle or the start of a callback takes
@@ -235,14 +270,19 @@ impl Finished {
 
     /// Marks it as done with, which doesn't block or allocate
     pub(crate) fn mark(&self) {
-        let _ = self.0.set(Instant::now());
+        let _ = self.0.set(Some(Instant::now()));
+    }
+
+    /// Marks it as already past, for when nothing can be using it
+    fn mark_past(&self) {
+        let _ = self.0.set(None);
     }
 
     /// Whether nothing can be using it any more
     pub(crate) fn is_past(&self) -> bool {
         self.0
             .get()
-            .is_some_and(|time| time.elapsed() > Self::GRACE)
+            .is_some_and(|time| time.is_none_or(|time| time.elapsed() > Self::GRACE))
     }
 }
 
@@ -321,6 +361,7 @@ impl AudioUnit {
     ///
     /// Other kinds of unit return an error
     pub fn start(&self) -> Result<(), CoreAudioError> {
+        self.instance.started.store(true, Ordering::Release);
         unsafe { AudioOutputUnitStart(self.raw()) }.check()
     }
 
@@ -340,6 +381,8 @@ impl AudioUnit {
     /// Each buffer is resized to `frames`
     ///
     /// Returns [`ErrorKind::WrongContext`] if another unit pulls from this one
+    /// Disconnecting it makes it work again, up to a second later if the other
+    /// unit was rendering by itself
     /// Don't call it on a unit that was [`start`](Self::start)ed
     pub fn render(
         &mut self,
@@ -348,7 +391,7 @@ impl AudioUnit {
         frames: u32,
         channels: &mut [Vec<f32>],
     ) -> Result<(), CoreAudioError> {
-        if self.instance.feeds_another.load(Ordering::Acquire) {
+        if self.instance.feeds_another() {
             return Err(CoreAudioError::from_error_kind(ErrorKind::WrongContext));
         }
 
@@ -501,6 +544,13 @@ impl AudioUnit {
             owner.attach(self)?;
         }
 
+        // Only what was there before the call, since that's certain to be gone
+        // after it
+        let replaced = match fed_input(&property.address, &value) {
+            Some(bus) => self.instance.feeding(bus),
+            None => Vec::new(),
+        };
+
         unsafe {
             AudioUnitSetProperty(
                 self.raw(),
@@ -512,6 +562,12 @@ impl AudioUnit {
             )
         }
         .check()?;
+
+        if !replaced.is_empty() {
+            let idle = self.instance.is_idle();
+            replaced.iter().for_each(|owner| owner.replaced(idle));
+            drop(replaced);
+        }
 
         self.instance.keep(value);
         Ok(())
@@ -554,7 +610,7 @@ impl AudioUnit {
         L: CanListen,
         E: HasAllData,
     {
-        PropertyListener::try_new(self, property.size, property.address, property.read)
+        PropertyListener::try_new(self, property)
     }
 
     /// Registers a listener that only reports that a property changed
@@ -590,7 +646,7 @@ impl AudioUnit {
         E: HasAllData,
         S: Fn(Result<V, CoreAudioError>) + Send + Sync + 'static,
     {
-        CallbackListener::try_new(self, property.size, property.address, property.read, sink)
+        CallbackListener::try_new(self, property, sink)
     }
 }
 
@@ -602,7 +658,8 @@ impl AudioUnit {
 /// [`UNIT_INPUT_MAKE_CONNECTION`](crate::UNIT_INPUT_MAKE_CONNECTION) of the unit
 /// that receives the audio
 ///
-/// The receiving unit keeps the source alive until it's dropped itself
+/// The receiving unit keeps the source alive until it's disconnected or dropped
+/// itself
 /// Don't connect units in a circle, because then neither is ever dropped
 pub struct UnitConnection {
     source: Option<Arc<UnitInstance>>,
@@ -634,22 +691,46 @@ impl UnitConnection {
 }
 
 /// The unit a connection comes from, kept by the one it goes to
-struct ConnectedSource(Option<Arc<UnitInstance>>);
+struct ConnectedSource {
+    source: Option<Arc<UnitInstance>>,
+    /// The bus it feeds of the unit it goes to
+    input: u32,
+    /// Set once something else feeds that bus
+    removed: Finished,
+    /// Itself, for the source to keep track of
+    this: Weak<Self>,
+}
 
 impl KeepAlive for ConnectedSource {
     /// Refuses to connect a unit to itself
     fn attach(&self, unit: &AudioUnit) -> Result<(), CoreAudioError> {
-        if let Some(source) = &self.0 {
+        if let Some(source) = &self.source {
             if Arc::ptr_eq(source, &unit.instance) {
                 return Err(CoreAudioError::from_error_kind(ErrorKind::InvalidValue));
             }
-            source.feeds_another.store(true, Ordering::Release);
+            source
+                .connections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.this.clone());
         }
         Ok(())
     }
 
     fn finished(&self) -> bool {
-        self.0.is_none()
+        self.source.is_none() || self.removed.is_past()
+    }
+
+    fn feeds(&self, bus: u32) -> bool {
+        self.input == bus
+    }
+
+    fn replaced(&self, idle: bool) {
+        if idle {
+            self.removed.mark_past();
+        } else {
+            self.removed.mark();
+        }
     }
 }
 
@@ -660,7 +741,26 @@ pub(crate) fn encode_unit_connection(value: UnitConnection) -> Qualifier {
         sourceOutputNumber: value.output,
         destInputNumber: value.input,
     };
-    Qualifier::owned_by(struct_bytes(raw), Arc::new(ConnectedSource(value.source)))
+    let source = Arc::new_cyclic(|this| ConnectedSource {
+        source: value.source,
+        input: value.input,
+        removed: Finished::default(),
+        this: this.clone(),
+    });
+    Qualifier::owned_by(struct_bytes(raw), source)
+}
+
+/// The input bus that writing `value` to the property at `address` feeds, if
+/// it feeds one
+fn fed_input(address: &AudioObjectPropertyAddress, value: &Qualifier) -> Option<u32> {
+    if address.mSelector == kAudioUnitProperty_MakeConnection {
+        let connection: AudioUnitConnection = unsafe { read_struct(&value.bytes) }.ok()?;
+        Some(connection.destInputNumber)
+    } else if address.mSelector == kAudioUnitProperty_SetRenderCallback {
+        Some(address.mElement)
+    } else {
+        None
+    }
 }
 
 // ---- Functions ------------

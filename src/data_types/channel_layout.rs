@@ -399,8 +399,10 @@ impl ChannelLayout {
             tag: ChannelLayoutTag(word(0)?),
             bitmap: word(1)?,
             descriptions: body
-                .chunks_exact(DESCRIPTION_SIZE)
-                .map(ChannelDescription::from_bytes)
+                .as_chunks::<DESCRIPTION_SIZE>()
+                .0
+                .iter()
+                .map(|chunk| ChannelDescription::from_bytes(chunk))
                 .collect::<Result<_, _>>()?,
         })
     }

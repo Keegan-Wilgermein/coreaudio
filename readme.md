@@ -41,8 +41,6 @@ Enums for audio format IDs (Linear PCM, AAC variants, ALAC, AC3, Opus, MP3, etc.
 
 ## Cargo features
 
-Neither is on by default.
-
 | Feature | Adds |
 |---|---|
 | `audio-units` | Audio Units, their properties and their data types. **Unstable**: anything behind it can change in a minor release, so pin the minor version if you use it. |
@@ -50,7 +48,7 @@ Neither is on by default.
 
 ```toml
 [dependencies]
-coreaudio = { version = "0.7", features = ["audio-units", "process-tap"] }
+coreaudio = { version = "~1.0", features = ["audio-units", "process-tap"] }
 ```
 
 ## Requirements
@@ -69,6 +67,7 @@ use coreaudio::{AudioObject, System, Scope, DEVICE_NAME};
 
 fn main() -> Result<(), coreaudio::CoreAudioError> {
     let system = AudioObject::<System>::default();
+    // Or just `AudioObject::default()`
 
     // List all output devices
     let devices = system.devices_with_scope(Scope::Output)?;
@@ -1242,7 +1241,7 @@ For instruments, including `AUSampler` and `AUMIDISynth`.
 | `SPATIAL_MIXER_ENABLE_HEAD_TRACKING` | `bool` | Read/Write | Yes | — |
 | `SPATIAL_MIXER_PERSONALIZED_HRTF_MODE` | `PersonalizedHRTFMode` | Read/Write | Yes | — |
 | `SPATIAL_MIXER_IS_USING_PERSONALIZED_HRTF` | `bool` | Read | Yes | — |
-| `AUDIO_MIX_SPATIAL_METADATA` | `Vec<u8>` | Read/Write | Yes | — |
+| `AUDIO_MIX_SPATIAL_METADATA` | `Option<Vec<u8>>` | Read/Write | Yes | — |
 | `AUDIO_MIX_ENABLE_SPATIALIZATION` | `bool` | Read/Write | Yes | — |
 | `MIXER_3D_INPUT_DOPPLER_SHIFT` | `bool` | Write | Yes | element, deprecated |
 | `MIXER_3D_INPUT_DISTANCE_ATTENUATION` | `Vec<u8>` | Read/Write | Yes | element, deprecated |

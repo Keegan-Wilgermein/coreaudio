@@ -400,6 +400,18 @@ pub(crate) trait KeepAlive: Send + Sync {
     fn finished(&self) -> bool {
         true
     }
+
+    /// Whether the value feeds input `bus` of the unit it was given to
+    #[cfg(feature = "audio-units")]
+    fn feeds(&self, _bus: u32) -> bool {
+        false
+    }
+
+    /// Tells a value that feeds an input that something else feeds it now
+    ///
+    /// `idle` says whether the unit can't be rendering at the moment
+    #[cfg(feature = "audio-units")]
+    fn replaced(&self, _idle: bool) {}
 }
 
 /// A value that's only held to be dropped later
@@ -9981,17 +9993,30 @@ pub const SPATIAL_MIXER_IS_USING_PERSONALIZED_HRTF: Property<
 );
 
 #[cfg(feature = "audio-units")]
-/// The remix metadata from the audio file (macOS 26.0+)
-pub const AUDIO_MIX_SPATIAL_METADATA: Property<Vec<u8>, Unit, ReadWrite, Listenable, NoExtra> =
-    Property::new(
-        address(
-            kAUAudioMixProperty_SpatialAudioMixMetadata,
-            kAudioUnitScope_Global,
-        ),
-        PropertySize::Unknown,
-        read_data,
-        encode_data,
-    );
+/// The remix metadata from the audio file, or `None` if the unit hasn't been
+/// given any (macOS 26.0+)
+///
+/// Only for Apple's `AUAudioMix`, which is `aufc` `amix` `appl`
+/// `AUSpatialMixer` uses the same number for something private, so reading this
+/// from one returns [`ErrorKind::DataConversion`](crate::ErrorKind::DataConversion)
+///
+/// Writing metadata the unit can't use returns an error if it's initialised, or
+/// makes initialising it fail if it isn't
+pub const AUDIO_MIX_SPATIAL_METADATA: Property<
+    Option<Vec<u8>>,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAUAudioMixProperty_SpatialAudioMixMetadata,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_optional_data,
+    encode_optional_data,
+);
 
 #[cfg(feature = "audio-units")]
 /// Whether the unit renders to speakers instead of ambisonics (macOS 26.0+)

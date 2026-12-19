@@ -262,9 +262,13 @@ pub(crate) fn encode_vec_distance_attenuation(value: Vec<DistanceAttenuation>) -
     Qualifier::from_bytes(bytes)
 }
 
-/// Encodes bytes as the `CFDataRef` CoreAudio takes
-pub(crate) fn encode_data(value: Vec<u8>) -> Qualifier {
-    Qualifier::from_object(CFData::from_buffer(&value))
+/// Encodes bytes as the `CFDataRef` CoreAudio takes, or a null reference for
+/// `None`
+pub(crate) fn encode_optional_data(value: Option<Vec<u8>>) -> Qualifier {
+    match value {
+        Some(value) => Qualifier::from_object(CFData::from_buffer(&value)),
+        None => Qualifier::from_bytes(0usize.to_ne_bytes().to_vec()),
+    }
 }
 
 /// Encodes a URL's text as the `CFURLRef` CoreAudio takes

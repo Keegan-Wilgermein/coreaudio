@@ -3,14 +3,15 @@
 //! Audio Units that come with macOS, rendered offline so nothing is played
 
 use coreaudio::{
-    AudioComponent, AudioFile, AudioUnit, ComponentDescription, ErrorKind, FILE_PLAYER_FILE_IDS,
-    FILE_PLAYER_FILE_REGION, FILE_PLAYER_PRIME, FrequencyResponseBin, MissingElement,
-    SCHEDULED_PLAYER_SCHEDULE_SLICE, SCHEDULED_PLAYER_START_TIME_STAMP, ScheduledAudioSlice,
-    ScheduledFileRegion, Time, UNIT_CLASS_INFO, UNIT_FACTORY_PRESETS, UNIT_FREQUENCY_RESPONSE,
-    UNIT_INPUT_MAKE_CONNECTION, UNIT_INPUT_SET_RENDER_CALLBACK, UNIT_MAXIMUM_FRAMES_PER_SLICE,
-    UNIT_PARAMETER_INFO, UNIT_PARAMETER_LIST, UNIT_PARAMETER_STRING_FROM_VALUE,
-    UNIT_PARAMETER_VALUE_FROM_STRING, UNIT_PRESENT_PRESET, UnitConnection, UnitParameterString,
-    UnitPreset, UnitRenderCallback, UnitScope,
+    AUDIO_MIX_SPATIAL_METADATA, AudioComponent, AudioFile, AudioUnit, ComponentDescription,
+    ErrorKind, FILE_PLAYER_FILE_IDS, FILE_PLAYER_FILE_REGION, FILE_PLAYER_PRIME,
+    FrequencyResponseBin, MissingElement, SCHEDULED_PLAYER_SCHEDULE_SLICE,
+    SCHEDULED_PLAYER_START_TIME_STAMP, ScheduledAudioSlice, ScheduledFileRegion, Time,
+    UNIT_CLASS_INFO, UNIT_FACTORY_PRESETS, UNIT_FREQUENCY_RESPONSE, UNIT_INPUT_MAKE_CONNECTION,
+    UNIT_INPUT_SET_RENDER_CALLBACK, UNIT_MAXIMUM_FRAMES_PER_SLICE, UNIT_PARAMETER_INFO,
+    UNIT_PARAMETER_LIST, UNIT_PARAMETER_STRING_FROM_VALUE, UNIT_PARAMETER_VALUE_FROM_STRING,
+    UNIT_PRESENT_PRESET, UnitConnection, UnitParameterString, UnitPreset, UnitRenderCallback,
+    UnitScope,
 };
 use std::{
     sync::{
@@ -32,6 +33,8 @@ pub fn run() {
     frequency_response();
     render_callback();
     connection();
+    disconnection();
+    spatial_metadata();
     scheduled_slice();
     file_player();
     listeners();
@@ -263,6 +266,72 @@ fn connection() {
             )
             .is_err()
     );
+}
+
+/// A source can be rendered again once it's disconnected
+fn disconnection() {
+    let mut source = constant_mixer(0.25);
+    source.initialize().unwrap();
+    let filter = apple(b"aufx", b"lpas");
+    let connect = |connection| {
+        filter
+            .set_property(UNIT_INPUT_MAKE_CONNECTION.for_element(0), connection)
+            .unwrap()
+    };
+    let refused = |source: &mut AudioUnit| {
+        let mut output = vec![Vec::new(); 2];
+        let time = Time::from_sample_time(0.0);
+        source
+            .render(0, time, FRAMES as u32, &mut output)
+            .is_err_and(|error| matches!(error.kind(), ErrorKind::WrongContext))
+    };
+
+    // Connecting it twice counts once
+    connect(UnitConnection::new(&source, 0, 0));
+    connect(UnitConnection::new(&source, 0, 0));
+    assert!(refused(&mut source));
+    connect(UnitConnection::disconnect(0));
+    assert!(!refused(&mut source));
+
+    // So does replacing it with a render callback, or dropping what it feeds
+    connect(UnitConnection::new(&source, 0, 0));
+    filter
+        .set_property(
+            UNIT_INPUT_SET_RENDER_CALLBACK.for_element(0),
+            UnitRenderCallback::new(|render| render.silence()),
+        )
+        .unwrap();
+    assert!(!refused(&mut source));
+    connect(UnitConnection::new(&source, 0, 0));
+    assert!(refused(&mut source));
+    drop(filter);
+    assert!(!refused(&mut source));
+}
+
+/// The metadata comes back as it was written, and writing `None` clears it
+fn spatial_metadata() {
+    // New in macOS 26
+    let description = ComponentDescription::new(*b"aufc", *b"amix", *b"appl");
+    if let Some(component) = AudioComponent::find(description).into_iter().next() {
+        let mix = component.new_unit().unwrap();
+        let read = || mix.get_property(AUDIO_MIX_SPATIAL_METADATA).unwrap();
+        assert_eq!(read(), None);
+
+        let data: Vec<u8> = (0..100).collect();
+        mix.set_property(AUDIO_MIX_SPATIAL_METADATA, Some(data.clone()))
+            .unwrap();
+        // Each read has to leave the unit's own reference alone
+        for _ in 0..10 {
+            assert_eq!(read().as_ref(), Some(&data));
+        }
+
+        mix.set_property(AUDIO_MIX_SPATIAL_METADATA, None).unwrap();
+        assert_eq!(read(), None);
+    }
+
+    // Uses the same number for a dictionary, which has to be an error
+    let mixer = apple(b"aumx", b"3dem");
+    assert!(mixer.get_property(AUDIO_MIX_SPATIAL_METADATA).is_err());
 }
 
 /// A slice plays once, then reports that it's finished

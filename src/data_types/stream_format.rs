@@ -14,12 +14,6 @@ use objc2_core_audio_types::{
     kAudioFormatMPEG4AAC_Spatial, kAudioFormatMPEGLayer3, kAudioFormatOpus,
 };
 
-/// Maximum value for a 20-bit signed integer sample
-const I20_MAX: i32 = 2i32.pow(20 - 1) - 1;
-
-/// Maximum value for a 24-bit signed integer sample
-const I24_MAX: i32 = 2i32.pow(24 - 1) - 1;
-
 /// Numeric encoding of audio samples
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -35,8 +29,6 @@ pub enum SampleEncoding {
 /// The concrete bit layout of an audio sample
 ///
 /// Constructed from a `bits_per_channel` value and a [`SampleEncoding`]
-/// Used by [`SampleFormat::resample`] to scale a normalised `f32` value into
-/// the target numeric type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SampleFormat {
@@ -84,85 +76,6 @@ impl SampleFormat {
             (SampleEncoding::Float, 32) => Some(SampleFormat::F32),
             (SampleEncoding::Float, 64) => Some(SampleFormat::F64),
             _ => None,
-        }
-    }
-
-    /// ## Deprecated
-    ///
-    /// Convert normalized f32 samples (`[-1.0, 1.0]`) into this format, writing
-    /// raw little-endian bytes into `dst`
-    /// `self` picks the output type — not the caller — so it can't silently
-    /// degrade to f32 like `resample::<T>` did
-    ///
-    /// `dst.len()` must be `src.len() * self.bytes_per_sample()`
-    #[deprecated = "Will no longer be updating this function"]
-    pub fn resample(&self, src: &[f32], dst: &mut [u8]) {
-        match self {
-            SampleFormat::F32 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(4)) {
-                    d.copy_from_slice(&s.to_le_bytes());
-                }
-            }
-            SampleFormat::F64 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(8)) {
-                    d.copy_from_slice(&(*s as f64).to_le_bytes());
-                }
-            }
-            SampleFormat::I8 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(1)) {
-                    d[0] = (s.clamp(-1.0, 1.0) as f64 * i8::MAX as f64).round() as i8 as u8;
-                }
-            }
-            SampleFormat::I16 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(2)) {
-                    let v = (s.clamp(-1.0, 1.0) as f64 * i16::MAX as f64).round() as i16;
-                    d.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            SampleFormat::I20 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(3)) {
-                    let v = (s.clamp(-1.0, 1.0) as f64 * I20_MAX as f64).round() as i32;
-                    d.copy_from_slice(&v.to_le_bytes()[..3]); // packing: CONFIRM
-                }
-            }
-            SampleFormat::I24 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(3)) {
-                    let v = (s.clamp(-1.0, 1.0) as f64 * I24_MAX as f64).round() as i32;
-                    d.copy_from_slice(&v.to_le_bytes()[..3]); // packing: CONFIRM
-                }
-            }
-            SampleFormat::I32 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(4)) {
-                    let v = (s.clamp(-1.0, 1.0) as f64 * i32::MAX as f64).round() as i32;
-                    d.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            SampleFormat::I64 => {
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(8)) {
-                    let v = (s.clamp(-1.0, 1.0) as f64 * i64::MAX as f64).round() as i64;
-                    d.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            SampleFormat::U8 => {
-                let mid = (u8::MAX as f64 + 1.0) / 2.0;
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(1)) {
-                    d[0] = (s.clamp(-1.0, 1.0) as f64 * (mid - 1.0) + mid).round() as u8;
-                }
-            }
-            SampleFormat::U16 => {
-                let mid = (u16::MAX as f64 + 1.0) / 2.0;
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(2)) {
-                    let v = (s.clamp(-1.0, 1.0) as f64 * (mid - 1.0) + mid).round() as u16;
-                    d.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            SampleFormat::U32 => {
-                let mid = (u32::MAX as f64 + 1.0) / 2.0;
-                for (s, d) in src.iter().zip(dst.chunks_exact_mut(4)) {
-                    let v = (s.clamp(-1.0, 1.0) as f64 * (mid - 1.0) + mid).round() as u32;
-                    d.copy_from_slice(&v.to_le_bytes());
-                }
-            }
         }
     }
 }

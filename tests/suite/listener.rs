@@ -4,9 +4,14 @@
 
 use super::CHANGE_TIMEOUT;
 use coreaudio::{
-    AudioObject, DEVICE_AVAILABLE_SAMPLE_RATES, DEVICE_NOMINAL_SAMPLE_RATE, Device, ErrorKind,
+    AudioObject, CallbackListener, DEVICE_AVAILABLE_SAMPLE_RATES, DEVICE_NOMINAL_SAMPLE_RATE,
+    Device, DeviceAggregateDevice, ErrorKind, MissingQualifier, OBJECT_OWNED_OBJECTS, ReadWrite,
+    System,
 };
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
 
 /// Runs every listener test
 pub fn run(device: AudioObject<Device>) {
@@ -16,6 +21,8 @@ pub fn run(device: AudioObject<Device>) {
     property_listener(device, original, other);
     stateless_listener(device, original, other);
     callback_listener(device, original, other);
+    one_shot_listener(device, original, other);
+    qualified_listener(device);
 
     assert_eq!(
         device.get_property(DEVICE_NOMINAL_SAMPLE_RATE).unwrap(),
@@ -122,6 +129,50 @@ fn callback_listener(device: AudioObject<Device>, original: f64, other: f64) {
     assert!(receiver.recv_timeout(Duration::from_millis(500)).is_err());
 
     restore(device, original);
+}
+
+/// A callback can drop its own listener, and keeps what it captured until it
+/// returns
+fn one_shot_listener(device: AudioObject<Device>, original: f64, other: f64) {
+    type Slot = Arc<Mutex<Option<CallbackListener<f64, Device, ReadWrite>>>>;
+
+    let captured = Arc::new(());
+    let held = Arc::downgrade(&captured);
+    let (sender, receiver) = mpsc::channel();
+    let slot = Slot::default();
+
+    let own = slot.clone();
+    let listener = device
+        .add_listener_with(DEVICE_NOMINAL_SAMPLE_RATE, move |_| {
+            let _captured = &captured;
+            let listener = own.lock().unwrap().take();
+            if listener.is_some() {
+                drop(listener);
+                let _ = sender.send(held.upgrade().is_some());
+            }
+        })
+        .unwrap();
+    *slot.lock().unwrap() = Some(listener);
+
+    device
+        .set_property(DEVICE_NOMINAL_SAMPLE_RATE, other)
+        .unwrap();
+    assert!(receiver.recv_timeout(CHANGE_TIMEOUT).unwrap());
+
+    restore(device, original);
+}
+
+/// A listener reads the new value with the qualifier it was given
+fn qualified_listener(device: AudioObject<Device>) {
+    let system = AudioObject::<System>::default();
+    let plugins = || OBJECT_OWNED_OBJECTS.with_qualifier(vec![u32::from_be_bytes(*b"aplg")]);
+
+    let listener = system.add_listener(plugins()).unwrap();
+    let aggregate = DeviceAggregateDevice::new("Qualified listener", vec![device], true).unwrap();
+
+    let heard = listener.block_for_duration(CHANGE_TIMEOUT).unwrap();
+    assert_eq!(heard, system.get_property(plugins()).unwrap());
+    drop(aggregate);
 }
 
 /// Puts the sample rate back and waits for it to take effect
