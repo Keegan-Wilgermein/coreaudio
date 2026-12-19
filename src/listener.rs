@@ -24,13 +24,18 @@
 use crate::errors::OSStatus;
 use crate::{
     Global,
-    audio_unit::{AudioUnit, Finished, UnitInstance, read_unit_property},
     data_types::{CustomPropertyDataType, CustomValue, PropertySize},
     errors::{CoreAudioError, ErrorKind, OSStatusCheck},
     object::get_property_internal,
-    property::{KeepAlive, NoExtra, Property, Qualifier, ReadWrite, Silent},
+    property::{NoExtra, Property, Qualifier, ReadWrite, Silent},
     read::{read_bytes, read_custom},
 };
+#[cfg(feature = "audio-units")]
+use crate::{
+    audio_unit::{AudioUnit, Finished, UnitInstance, read_unit_property},
+    property::KeepAlive,
+};
+#[cfg(feature = "audio-units")]
 use objc2_audio_toolbox::{
     AudioComponentInstance, AudioUnitAddPropertyListener,
     AudioUnitRemovePropertyListenerWithUserData,
@@ -40,33 +45,34 @@ use objc2_core_audio::{
     AudioObjectRemovePropertyListener,
 };
 use std::ptr::NonNull;
+#[cfg(feature = "audio-units")]
+use std::sync::{Arc, Weak};
 use std::{
     ffi::c_void,
     marker::PhantomData,
-    sync::{
-        Arc, Weak,
-        mpsc::{self, Receiver, RecvTimeoutError},
-    },
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
     time::Duration,
 };
 
 // ---- Registration ------------
 
 /// What a listener is registered on
-pub(crate) enum Target<'a> {
+pub(crate) enum Target {
     Object(AudioObjectID),
-    Unit(&'a AudioUnit),
+    #[cfg(feature = "audio-units")]
+    Unit(Arc<UnitInstance>),
 }
 
-impl From<AudioObjectID> for Target<'_> {
+impl From<AudioObjectID> for Target {
     fn from(value: AudioObjectID) -> Self {
         Self::Object(value)
     }
 }
 
-impl<'a> From<&'a AudioUnit> for Target<'a> {
-    fn from(value: &'a AudioUnit) -> Self {
-        Self::Unit(value)
+#[cfg(feature = "audio-units")]
+impl From<&AudioUnit> for Target {
+    fn from(value: &AudioUnit) -> Self {
+        Self::Unit(value.instance().clone())
     }
 }
 
@@ -81,6 +87,7 @@ struct Change {
 #[derive(Clone, Copy)]
 enum Source {
     Object(AudioObjectID),
+    #[cfg(feature = "audio-units")]
     Unit(AudioComponentInstance),
 }
 
@@ -100,6 +107,7 @@ impl Change {
                     });
                 get_property_internal(id, property)
             }
+            #[cfg(feature = "audio-units")]
             Source::Unit(unit) => read_unit_property(unit, self.address, size, read),
         }
     }
@@ -116,6 +124,7 @@ enum Registration {
         /// Boxed again, so that it has a thin pointer to pass to the C callback
         notify: *mut Notify,
     },
+    #[cfg(feature = "audio-units")]
     Unit {
         /// Weak, so that a listener doesn't keep a unit running
         unit: Weak<UnitInstance>,
@@ -128,6 +137,7 @@ enum Registration {
 unsafe impl Send for Registration {}
 unsafe impl Sync for Registration {}
 
+#[cfg(feature = "audio-units")]
 /// What a unit's C callback gets a pointer to
 ///
 /// The unit keeps it, because a callback may be running on another thread as
@@ -138,6 +148,7 @@ struct UnitNotify {
     removed: Finished,
 }
 
+#[cfg(feature = "audio-units")]
 impl KeepAlive for UnitNotify {
     fn finished(&self) -> bool {
         self.removed.is_past()
@@ -178,6 +189,7 @@ impl Registration {
                     notify,
                 })
             }
+            #[cfg(feature = "audio-units")]
             Target::Unit(unit) => {
                 let notify = Arc::new(UnitNotify {
                     address,
@@ -195,10 +207,9 @@ impl Registration {
                     .check()?;
                 }
 
-                unit.instance()
-                    .keep(Qualifier::owned_by(Vec::new(), notify.clone()));
+                unit.keep(Qualifier::owned_by(Vec::new(), notify.clone()));
                 Ok(Self::Unit {
-                    unit: Arc::downgrade(unit.instance()),
+                    unit: Arc::downgrade(&unit),
                     notify,
                 })
             }
@@ -222,6 +233,7 @@ impl Drop for Registration {
                 );
                 drop(Box::from_raw(*notify));
             },
+            #[cfg(feature = "audio-units")]
             Self::Unit { unit, notify } => {
                 // A unit that's gone took its listeners with it
                 if let Some(unit) = unit.upgrade() {
@@ -250,7 +262,7 @@ impl Drop for Registration {
 /// - `A` — the access mode (`ReadOnly` or `ReadWrite`)
 ///
 /// Obtain a `PropertyListener` by calling `add_listener` on an
-/// [`AudioObject`](crate::AudioObject) or an [`AudioUnit`]
+/// [`AudioObject`](crate::AudioObject) or an `AudioUnit`
 pub struct PropertyListener<T, D, A> {
     /// Removes the listener when dropped
     _registration: Registration,
@@ -264,8 +276,8 @@ impl<T, D, A> PropertyListener<T, D, A> {
     ///
     /// `read` is the deserialisation function taken from the `Property` constant
     /// and is called inside the CoreAudio callback each time the property changes
-    pub(crate) fn try_new<'a>(
-        target: impl Into<Target<'a>>,
+    pub(crate) fn try_new(
+        target: impl Into<Target>,
         size: PropertySize,
         address: AudioObjectPropertyAddress,
         read: fn(&[u8]) -> Result<T, CoreAudioError>,
@@ -353,7 +365,7 @@ impl<T, D, A> PropertyListener<T, D, A> {
 /// - `A` — the access mode (`ReadOnly` or `ReadWrite`)
 ///
 /// Obtain a `StatelessPropertyListener` by calling `add_stateless_listener` on
-/// an [`AudioObject`](crate::AudioObject) or an [`AudioUnit`]
+/// an [`AudioObject`](crate::AudioObject) or an `AudioUnit`
 /// Dropping it removes the listener
 pub struct StatelessPropertyListener<D, A> {
     /// Removes the listener when dropped
@@ -367,8 +379,8 @@ impl<D, A> StatelessPropertyListener<D, A> {
     /// Registers a property listener on `target`
     ///
     /// Only the address is needed, because the property is never read
-    pub(crate) fn try_new<'a>(
-        target: impl Into<Target<'a>>,
+    pub(crate) fn try_new(
+        target: impl Into<Target>,
         address: AudioObjectPropertyAddress,
     ) -> Result<Self, CoreAudioError> {
         let (sender, receiver) = mpsc::channel::<()>();
@@ -459,7 +471,7 @@ type PropertyOf<T, D, A> = fn() -> (T, D, A);
 /// a thread waiting for changes, and it can be moved between threads
 ///
 /// Obtain a `CallbackListener` by calling `add_listener_with` on an
-/// [`AudioObject`](crate::AudioObject) or an [`AudioUnit`]
+/// [`AudioObject`](crate::AudioObject) or an `AudioUnit`
 /// Dropping it removes the listener
 pub struct CallbackListener<T, D, A> {
     /// Removes the listener when dropped
@@ -470,8 +482,8 @@ pub struct CallbackListener<T, D, A> {
 impl<T, D, A> CallbackListener<T, D, A> {
     /// Registers a property listener on `target` that calls `sink` on every
     /// change
-    pub(crate) fn try_new<'a, S>(
-        target: impl Into<Target<'a>>,
+    pub(crate) fn try_new<S>(
+        target: impl Into<Target>,
         size: PropertySize,
         address: AudioObjectPropertyAddress,
         read: fn(&[u8]) -> Result<T, CoreAudioError>,
@@ -568,6 +580,7 @@ unsafe extern "C-unwind" fn object_callback(
     0
 }
 
+#[cfg(feature = "audio-units")]
 /// CoreAudio property listener callback for an audio unit
 ///
 /// Units only listen by property ID, so changes to any other scope or element

@@ -33,11 +33,12 @@ fn main() {
 ///
 /// Nothing in here changes a setting or plays anything, so it can be run by
 /// itself at any time with `cargo test --test main offline`
-/// Add `--features process-tap` to include taps
+/// Add `--features audio-units,process-tap` to include units and taps
 #[test]
 fn offline() {
     suite::translate::run();
     suite::hardware::run();
+    #[cfg(feature = "audio-units")]
     suite::unit::run();
     #[cfg(feature = "process-tap")]
     suite::tap::run();

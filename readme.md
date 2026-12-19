@@ -23,7 +23,7 @@ Subscribe to property changes with `add_listener`, then poll with `latest()`, dr
 - **IO Procs**<br>
 Register audio render callbacks on devices with `add_io_proc` and control playback with `play()` / `pause()`. Every buffer also carries the cycle's `Time` stamps, with the sample, host, word clock and SMPTE clocks each returned only if the device filled them in.
 - **Audio Units**<br>
-Find and run outputs, mixers, effects, instruments and players with `AudioUnit`. It has the same typed property methods and listeners as an `AudioObject`, and takes plain closures for render and MIDI callbacks.
+With the `audio-units` feature, find and run outputs, mixers, effects, instruments and players with `AudioUnit`. It has the same typed property methods and listeners as an `AudioObject`, and takes plain closures for render and MIDI callbacks.
 - **Workgroups**<br>
 Read a device's or unit's `OSWorkgroup` and `join` your own real-time threads to it.
 - **Aggregate devices**<br>
@@ -39,11 +39,27 @@ All CoreAudio `OSStatus` codes are mapped to a typed `ErrorKind` enum with human
 - **Format support**<br>
 Enums for audio format IDs (Linear PCM, AAC variants, ALAC, AC3, Opus, MP3, etc.), format flags, sample formats, transport types, and terminal types.
 
+## Cargo features
+
+Neither is on by default.
+
+| Feature | Adds |
+|---|---|
+| `audio-units` | Audio Units, their properties and their data types. **Unstable**: anything behind it can change in a minor release, so pin the minor version if you use it. |
+| `process-tap` | Process taps, and the aggregate devices that read them. Needs macOS 14.2 or later to compile. |
+
+```toml
+[dependencies]
+coreaudio = { version = "0.7", features = ["audio-units", "process-tap"] }
+```
+
 ## Requirements
 
 - macOS (the crate is gated with `#[cfg(target_os = "macos")]`)
-- [`objc2-core-audio`](https://crates.io/crates/objc2-core-audio), [`objc2-core-audio-types`](https://crates.io/crates/objc2-core-audio-types) and [`objc2-audio-toolbox`](https://crates.io/crates/objc2-audio-toolbox) for raw FFI bindings, and [`block2`](https://crates.io/crates/block2) for the properties that take a block
+- [`objc2-core-audio`](https://crates.io/crates/objc2-core-audio), [`objc2-core-audio-types`](https://crates.io/crates/objc2-core-audio-types) and [`objc2-audio-toolbox`](https://crates.io/crates/objc2-audio-toolbox) for raw FFI bindings
 - [`core-foundation`](https://crates.io/crates/core-foundation) for `CFString` handling
+- None of those crates' types appear in the public API
+- The optional `audio-units` feature adds [`block2`](https://crates.io/crates/block2) for the properties that take a block
 - macOS 14.2+ for process objects and taps. The optional `process-tap` feature adds [`objc2`](https://crates.io/crates/objc2) and [`objc2-foundation`](https://crates.io/crates/objc2-foundation) which won't compile on older versions of macOS.
 
 ## Quick start
@@ -458,6 +474,8 @@ for control in system.current_device(Scope::Output)?.controls()? {
 
 ### Running an Audio Unit
 
+This needs the `audio-units` feature.
+
 An `AudioUnit` is made from a `ComponentDescription`, or from an `AudioComponent` found with `AudioComponent::find`. Its properties are the constants made for `Unit`, and it's stopped and disposed of when it's dropped.
 
 ```rust
@@ -496,6 +514,8 @@ Output units, such as `ComponentDescription::HAL_OUTPUT`, play what they render 
 A unit keeps whatever you give it, such as callbacks, files and buffers, alive for as long as CoreAudio may use it.
 
 ### Scheduling files and buffers
+
+This needs the `audio-units` feature.
 
 ```rust
 use coreaudio::{
@@ -862,7 +882,7 @@ These are read from an `AudioObject<Device>`. The `AGGREGATE_*` properties only 
 | `SYSTEM_TRANSLATE_PID_TO_PROCESS` | `u32` | Read | No | qualifier: `i32` |
 | `SYSTEM_PROCESS_INPUT_MUTE` | `bool` | Read/Write | Yes | — |
 | `SYSTEM_PROCESS_IS_MAIN` | `bool` | Read | No | — |
-| `SYSTEM_RUN_LOOP` | `Option<CFRunLoop>` | Read/Write | No | deprecated |
+| `SYSTEM_RUN_LOOP` | `Option<RunLoop>` | Read/Write | No | deprecated |
 | `SYSTEM_DEVICE_FOR_UID` | `ValueTranslation<String, u32>` | Read | No | translate, deprecated |
 | `SYSTEM_PLUGIN_FOR_BUNDLE_ID` | `ValueTranslation<String, u32>` | Read | No | translate, deprecated |
 | `SYSTEM_BOOT_CHIME_VOLUME_SCALAR` | `f32` | Read/Write | Yes | deprecated |
@@ -1000,6 +1020,8 @@ For the IDs in `DEVICE_CONTROL_LIST` and `CLOCK_CONTROL_LIST`. Each control only
 | `STEREO_PAN_CONTROL_CHANNELS` | `ChannelPair` | Read | No | — |
 
 ### Audio Unit properties
+
+These, and every table after them, need the `audio-units` feature.
 
 Most units have some of these. `UNIT_INPUT_*` and `UNIT_OUTPUT_*` take the bus as their element.
 

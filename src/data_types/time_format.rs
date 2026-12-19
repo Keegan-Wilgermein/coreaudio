@@ -7,6 +7,7 @@
 //! The accessors on [`Time`] check the flags for you and return `None` for
 //! any clock that isn't valid
 
+use crate::raw::{FromRaw, IntoRaw};
 use objc2_core_audio_types::{
     AudioTimeStamp, AudioTimeStampFlags, SMPTETime as RawSMPTETime, SMPTETimeFlags, SMPTETimeType,
 };
@@ -103,34 +104,28 @@ impl Time {
     }
 }
 
-impl From<AudioTimeStamp> for Time {
-    fn from(value: AudioTimeStamp) -> Self {
+impl FromRaw<AudioTimeStamp> for Time {
+    fn from_raw(value: AudioTimeStamp) -> Self {
         Self {
             sample_time: value.mSampleTime,
             host_time: value.mHostTime,
             rate_scalar: value.mRateScalar,
             world_clock_time: value.mWordClockTime,
-            smpte_time: value.mSMPTETime.into(),
-            flags: value.mFlags.into(),
+            smpte_time: SMPTETime::from_raw(value.mSMPTETime),
+            flags: TimeFlags::from_raw(value.mFlags),
         }
     }
 }
 
-impl From<&AudioTimeStamp> for Time {
-    fn from(value: &AudioTimeStamp) -> Self {
-        (*value).into()
-    }
-}
-
-impl From<Time> for AudioTimeStamp {
-    fn from(value: Time) -> Self {
-        Self {
-            mSampleTime: value.sample_time,
-            mHostTime: value.host_time,
-            mRateScalar: value.rate_scalar,
-            mWordClockTime: value.world_clock_time,
-            mSMPTETime: value.smpte_time.into(),
-            mFlags: value.flags.into(),
+impl IntoRaw<AudioTimeStamp> for Time {
+    fn into_raw(self) -> AudioTimeStamp {
+        AudioTimeStamp {
+            mSampleTime: self.sample_time,
+            mHostTime: self.host_time,
+            mRateScalar: self.rate_scalar,
+            mWordClockTime: self.world_clock_time,
+            mSMPTETime: self.smpte_time.into_raw(),
+            mFlags: self.flags.into_raw(),
             mReserved: 0,
         }
     }
@@ -159,14 +154,14 @@ pub struct SMPTETime {
     pub frames: i16,
 }
 
-impl From<RawSMPTETime> for SMPTETime {
-    fn from(value: RawSMPTETime) -> Self {
+impl FromRaw<RawSMPTETime> for SMPTETime {
+    fn from_raw(value: RawSMPTETime) -> Self {
         Self {
             sub_frames: value.mSubframes,
             sub_frame_divisor: value.mSubframeDivisor,
             counter: value.mCounter,
-            kind: value.mType.into(),
-            flags: value.mFlags.into(),
+            kind: SMPTETimeKind::from_raw(value.mType),
+            flags: SMPTETimeStatus::from_raw(value.mFlags),
             hours: value.mHours,
             minutes: value.mMinutes,
             seconds: value.mSeconds,
@@ -175,18 +170,18 @@ impl From<RawSMPTETime> for SMPTETime {
     }
 }
 
-impl From<SMPTETime> for RawSMPTETime {
-    fn from(value: SMPTETime) -> Self {
-        Self {
-            mSubframes: value.sub_frames,
-            mSubframeDivisor: value.sub_frame_divisor,
-            mCounter: value.counter,
-            mType: value.kind.into(),
-            mFlags: value.flags.into(),
-            mHours: value.hours,
-            mMinutes: value.minutes,
-            mSeconds: value.seconds,
-            mFrames: value.frames,
+impl IntoRaw<RawSMPTETime> for SMPTETime {
+    fn into_raw(self) -> RawSMPTETime {
+        RawSMPTETime {
+            mSubframes: self.sub_frames,
+            mSubframeDivisor: self.sub_frame_divisor,
+            mCounter: self.counter,
+            mType: self.kind.into_raw(),
+            mFlags: self.flags.into_raw(),
+            mHours: self.hours,
+            mMinutes: self.minutes,
+            mSeconds: self.seconds,
+            mFrames: self.frames,
         }
     }
 }
@@ -206,8 +201,8 @@ pub struct TimeFlags {
     pub smpte_time_valid: bool,
 }
 
-impl From<AudioTimeStampFlags> for TimeFlags {
-    fn from(value: AudioTimeStampFlags) -> Self {
+impl FromRaw<AudioTimeStampFlags> for TimeFlags {
+    fn from_raw(value: AudioTimeStampFlags) -> Self {
         Self {
             sample_time_valid: value.contains(AudioTimeStampFlags::SampleTimeValid),
             host_time_valid: value.contains(AudioTimeStampFlags::HostTimeValid),
@@ -218,14 +213,17 @@ impl From<AudioTimeStampFlags> for TimeFlags {
     }
 }
 
-impl From<TimeFlags> for AudioTimeStampFlags {
-    fn from(value: TimeFlags) -> Self {
-        let mut flags = Self::empty();
-        flags.set(Self::SampleTimeValid, value.sample_time_valid);
-        flags.set(Self::HostTimeValid, value.host_time_valid);
-        flags.set(Self::RateScalarValid, value.rate_scalar_valid);
-        flags.set(Self::WordClockTimeValid, value.word_clock_time_valid);
-        flags.set(Self::SMPTETimeValid, value.smpte_time_valid);
+impl IntoRaw<AudioTimeStampFlags> for TimeFlags {
+    fn into_raw(self) -> AudioTimeStampFlags {
+        let mut flags = AudioTimeStampFlags::empty();
+        flags.set(AudioTimeStampFlags::SampleTimeValid, self.sample_time_valid);
+        flags.set(AudioTimeStampFlags::HostTimeValid, self.host_time_valid);
+        flags.set(AudioTimeStampFlags::RateScalarValid, self.rate_scalar_valid);
+        flags.set(
+            AudioTimeStampFlags::WordClockTimeValid,
+            self.word_clock_time_valid,
+        );
+        flags.set(AudioTimeStampFlags::SMPTETimeValid, self.smpte_time_valid);
         flags
     }
 }
@@ -239,8 +237,8 @@ pub struct SMPTETimeStatus {
     pub running: bool,
 }
 
-impl From<SMPTETimeFlags> for SMPTETimeStatus {
-    fn from(value: SMPTETimeFlags) -> Self {
+impl FromRaw<SMPTETimeFlags> for SMPTETimeStatus {
+    fn from_raw(value: SMPTETimeFlags) -> Self {
         Self {
             valid: value.contains(SMPTETimeFlags::Valid),
             running: value.contains(SMPTETimeFlags::Running),
@@ -248,11 +246,11 @@ impl From<SMPTETimeFlags> for SMPTETimeStatus {
     }
 }
 
-impl From<SMPTETimeStatus> for SMPTETimeFlags {
-    fn from(value: SMPTETimeStatus) -> Self {
-        let mut flags = Self::empty();
-        flags.set(Self::Valid, value.valid);
-        flags.set(Self::Running, value.running);
+impl IntoRaw<SMPTETimeFlags> for SMPTETimeStatus {
+    fn into_raw(self) -> SMPTETimeFlags {
+        let mut flags = SMPTETimeFlags::empty();
+        flags.set(SMPTETimeFlags::Valid, self.valid);
+        flags.set(SMPTETimeFlags::Running, self.running);
         flags
     }
 }
@@ -261,6 +259,7 @@ impl From<SMPTETimeStatus> for SMPTETimeFlags {
 
 /// The frame rate a [`SMPTETime`] is counted in
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum SMPTETimeKind {
     /// 23.98 frames per second
     Fps2398,
@@ -292,8 +291,8 @@ pub enum SMPTETimeKind {
     Unknown(u32),
 }
 
-impl From<SMPTETimeType> for SMPTETimeKind {
-    fn from(value: SMPTETimeType) -> Self {
+impl FromRaw<SMPTETimeType> for SMPTETimeKind {
+    fn from_raw(value: SMPTETimeType) -> Self {
         match value {
             SMPTETimeType::Type2398 => Self::Fps2398,
             SMPTETimeType::Type24 => Self::Fps24,
@@ -312,22 +311,22 @@ impl From<SMPTETimeType> for SMPTETimeKind {
     }
 }
 
-impl From<SMPTETimeKind> for SMPTETimeType {
-    fn from(value: SMPTETimeKind) -> Self {
-        match value {
-            SMPTETimeKind::Fps2398 => Self::Type2398,
-            SMPTETimeKind::Fps24 => Self::Type24,
-            SMPTETimeKind::Fps25 => Self::Type25,
-            SMPTETimeKind::Fps30Drop => Self::Type30Drop,
-            SMPTETimeKind::Fps30 => Self::Type30,
-            SMPTETimeKind::Fps2997 => Self::Type2997,
-            SMPTETimeKind::Fps2997Drop => Self::Type2997Drop,
-            SMPTETimeKind::Fps60 => Self::Type60,
-            SMPTETimeKind::Fps5994 => Self::Type5994,
-            SMPTETimeKind::Fps60Drop => Self::Type60Drop,
-            SMPTETimeKind::Fps5994Drop => Self::Type5994Drop,
-            SMPTETimeKind::Fps50 => Self::Type50,
-            SMPTETimeKind::Unknown(other) => Self(other),
+impl IntoRaw<SMPTETimeType> for SMPTETimeKind {
+    fn into_raw(self) -> SMPTETimeType {
+        match self {
+            SMPTETimeKind::Fps2398 => SMPTETimeType::Type2398,
+            SMPTETimeKind::Fps24 => SMPTETimeType::Type24,
+            SMPTETimeKind::Fps25 => SMPTETimeType::Type25,
+            SMPTETimeKind::Fps30Drop => SMPTETimeType::Type30Drop,
+            SMPTETimeKind::Fps30 => SMPTETimeType::Type30,
+            SMPTETimeKind::Fps2997 => SMPTETimeType::Type2997,
+            SMPTETimeKind::Fps2997Drop => SMPTETimeType::Type2997Drop,
+            SMPTETimeKind::Fps60 => SMPTETimeType::Type60,
+            SMPTETimeKind::Fps5994 => SMPTETimeType::Type5994,
+            SMPTETimeKind::Fps60Drop => SMPTETimeType::Type60Drop,
+            SMPTETimeKind::Fps5994Drop => SMPTETimeType::Type5994Drop,
+            SMPTETimeKind::Fps50 => SMPTETimeType::Type50,
+            SMPTETimeKind::Unknown(other) => SMPTETimeType(other),
         }
     }
 }

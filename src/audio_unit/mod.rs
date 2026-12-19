@@ -18,6 +18,8 @@
 // ---- Modules ------------
 mod buffers;
 mod callbacks;
+pub(crate) mod encode;
+pub(crate) mod read;
 
 // ---- Re-exports ------------
 pub use buffers::{AudioFile, ScheduledAudioSlice, ScheduledFileRegion, UnitExternalBuffer};
@@ -40,6 +42,7 @@ pub(crate) use callbacks::{
 };
 
 // ---- Imports ------------
+use self::read::read_stream_description_raw;
 use crate::{
     buffer_list::BufferList,
     data_types::{ComponentDescription, PropertySize, Time, UnitScope},
@@ -48,7 +51,8 @@ use crate::{
     listener::{CallbackListener, PropertyListener, StatelessPropertyListener},
     object::Unit,
     property::{KeepAlive, Property, Qualifier},
-    read::{read_stream_description_raw, read_string},
+    raw::{FromRaw, IntoRaw},
+    read::read_string,
     traits::{CanListen, HasAllData, Readable, Writeable},
 };
 use buffers::is_deinterleaved_f32;
@@ -91,7 +95,7 @@ impl AudioComponent {
     /// A type, subtype or manufacturer of `0` matches anything, so
     /// `ComponentDescription::default()` lists them all
     pub fn find(description: ComponentDescription) -> Vec<Self> {
-        let mut description: AudioComponentDescription = description.into();
+        let mut description: AudioComponentDescription = description.into_raw();
         let mut components = Vec::new();
         let mut last: RawComponent = null_mut();
 
@@ -114,11 +118,11 @@ impl AudioComponent {
 
     /// The component's exact type, subtype and manufacturer
     pub fn description(&self) -> Result<ComponentDescription, CoreAudioError> {
-        let mut description: AudioComponentDescription = ComponentDescription::default().into();
+        let mut description: AudioComponentDescription = ComponentDescription::default().into_raw();
         unsafe {
             AudioComponentGetDescription(self.raw(), NonNull::from(&mut description)).check()?
         };
-        Ok(description.into())
+        Ok(ComponentDescription::from_raw(description))
     }
 
     /// The component's version, with the major, minor and bug fix versions in
@@ -250,6 +254,11 @@ impl Finished {
 /// Any other unit renders when a unit it's connected to does, or with
 /// [`render`](Self::render)
 ///
+/// It has the same property methods as an
+/// [`AudioObject`](crate::AudioObject), for the constants made for [`Unit`]:
+/// those beginning with `UNIT_`, and the ones for a kind of unit, such as
+/// `OUTPUT_UNIT_` or `MIXER_UNIT_`
+///
 /// Never drop one from inside one of its own callbacks
 pub struct AudioUnit {
     instance: Arc<UnitInstance>,
@@ -361,7 +370,7 @@ impl AudioUnit {
         }));
 
         let mut flags = AudioUnitRenderActionFlags::empty();
-        let mut time = time.into();
+        let mut time = time.into_raw();
         unsafe {
             AudioUnitRender(
                 self.raw(),

@@ -17,19 +17,25 @@
 use crate::tap::{TapDescription, encode_tap_description, read_tap_description};
 use crate::{
     Scope,
-    audio_unit::*,
     data_types::*,
     encode::*,
     errors::CoreAudioError,
     io_proc::{RegisteredBufferList, encode_registered_buffer_list, read_registered_buffer_list},
     object::{
         AudioBox, Clock, Control, Device, Global, Plugin, Process, Stream, SubTap, System, Tap,
-        Unit,
     },
     read::*,
+    run_loop::RunLoop,
     workgroup::OSWorkgroup,
 };
-use core_foundation::{base::TCFType, runloop::CFRunLoop, string::CFString};
+#[cfg(feature = "audio-units")]
+use crate::{
+    audio_unit::{encode::*, read::*, *},
+    object::Unit,
+};
+use core_foundation::{base::TCFType, string::CFString};
+#[cfg(feature = "audio-units")]
+#[allow(deprecated)]
 use objc2_audio_toolbox::{
     kAUAudioMixProperty_EnableSpatialization, kAUAudioMixProperty_SpatialAudioMixMetadata,
     kAUMIDISynthProperty_EnablePreload, kAUNBandEQProperty_BiquadCoefficients,
@@ -41,8 +47,7 @@ use objc2_audio_toolbox::{
     kAUSamplerProperty_LoadPresetFromBank, kAUVoiceIOProperty_BypassVoiceProcessing,
     kAUVoiceIOProperty_MuteOutput, kAUVoiceIOProperty_MutedSpeechActivityEventListener,
     kAUVoiceIOProperty_OtherAudioDuckingConfiguration, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
-    kAudioHardwareServiceDeviceProperty_VirtualMainBalance,
-    kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioOutputUnitProperty_ChannelMap,
+    kAUVoiceIOProperty_VoiceProcessingQuality, kAudioOutputUnitProperty_ChannelMap,
     kAudioOutputUnitProperty_CurrentDevice, kAudioOutputUnitProperty_EnableIO,
     kAudioOutputUnitProperty_HasIO, kAudioOutputUnitProperty_HostReceivesRemoteControlEvents,
     kAudioOutputUnitProperty_HostTransportState, kAudioOutputUnitProperty_IsRunning,
@@ -53,15 +58,16 @@ use objc2_audio_toolbox::{
     kAudioUnitMigrateProperty_OldAutomation, kAudioUnitOfflineProperty_InputSize,
     kAudioUnitOfflineProperty_OutputSize, kAudioUnitOfflineProperty_PreflightName,
     kAudioUnitOfflineProperty_PreflightRequirements, kAudioUnitOfflineProperty_StartOffset,
-    kAudioUnitProperty_AUHostIdentifier, kAudioUnitProperty_AddParameterMIDIMapping,
-    kAudioUnitProperty_AllParameterMIDIMappings, kAudioUnitProperty_AudioChannelLayout,
-    kAudioUnitProperty_AudioUnitMIDIProtocol, kAudioUnitProperty_BypassEffect,
-    kAudioUnitProperty_CPULoad, kAudioUnitProperty_ClassInfo,
+    kAudioUnitProperty_3DMixerDistanceAtten, kAudioUnitProperty_AUHostIdentifier,
+    kAudioUnitProperty_AddParameterMIDIMapping, kAudioUnitProperty_AllParameterMIDIMappings,
+    kAudioUnitProperty_AudioChannelLayout, kAudioUnitProperty_AudioUnitMIDIProtocol,
+    kAudioUnitProperty_BypassEffect, kAudioUnitProperty_CPULoad, kAudioUnitProperty_ClassInfo,
     kAudioUnitProperty_ClassInfoFromDocument, kAudioUnitProperty_CocoaUI,
     kAudioUnitProperty_ContextName, kAudioUnitProperty_CurrentPlayTime,
     kAudioUnitProperty_CurrentPreset, kAudioUnitProperty_DeferredRendererExtraLatency,
     kAudioUnitProperty_DeferredRendererPullSize, kAudioUnitProperty_DeferredRendererWaitFrames,
-    kAudioUnitProperty_DependentParameters, kAudioUnitProperty_ElementCount,
+    kAudioUnitProperty_DependentParameters, kAudioUnitProperty_DistanceAttenuationData,
+    kAudioUnitProperty_DopplerShift, kAudioUnitProperty_ElementCount,
     kAudioUnitProperty_ElementName, kAudioUnitProperty_FactoryPresets,
     kAudioUnitProperty_FastDispatch, kAudioUnitProperty_FrequencyResponse,
     kAudioUnitProperty_GetUIComponentList, kAudioUnitProperty_HostCallbacks,
@@ -85,14 +91,14 @@ use objc2_audio_toolbox::{
     kAudioUnitProperty_PresentPreset, kAudioUnitProperty_PresentationLatency,
     kAudioUnitProperty_RemoteControlEventListener, kAudioUnitProperty_RemoveParameterMIDIMapping,
     kAudioUnitProperty_RenderContextObserver, kAudioUnitProperty_RenderQuality,
-    kAudioUnitProperty_RequestViewController, kAudioUnitProperty_ReverbRoomType,
-    kAudioUnitProperty_SRCAlgorithm, kAudioUnitProperty_SampleRate,
-    kAudioUnitProperty_SampleRateConverterComplexity, kAudioUnitProperty_ScheduleAudioSlice,
-    kAudioUnitProperty_ScheduleStartTimeStamp, kAudioUnitProperty_ScheduledFileBufferSizeFrames,
-    kAudioUnitProperty_ScheduledFileIDs, kAudioUnitProperty_ScheduledFileNumberBuffers,
-    kAudioUnitProperty_ScheduledFilePrime, kAudioUnitProperty_ScheduledFileRegion,
-    kAudioUnitProperty_SetExternalBuffer, kAudioUnitProperty_SetRenderCallback,
-    kAudioUnitProperty_ShouldAllocateBuffer,
+    kAudioUnitProperty_RequestViewController, kAudioUnitProperty_ReverbPreset,
+    kAudioUnitProperty_ReverbRoomType, kAudioUnitProperty_SRCAlgorithm,
+    kAudioUnitProperty_SampleRate, kAudioUnitProperty_SampleRateConverterComplexity,
+    kAudioUnitProperty_ScheduleAudioSlice, kAudioUnitProperty_ScheduleStartTimeStamp,
+    kAudioUnitProperty_ScheduledFileBufferSizeFrames, kAudioUnitProperty_ScheduledFileIDs,
+    kAudioUnitProperty_ScheduledFileNumberBuffers, kAudioUnitProperty_ScheduledFilePrime,
+    kAudioUnitProperty_ScheduledFileRegion, kAudioUnitProperty_SetExternalBuffer,
+    kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_ShouldAllocateBuffer,
     kAudioUnitProperty_SpatialMixerAnyInputIsUsingPersonalizedHRTF,
     kAudioUnitProperty_SpatialMixerAttenuationCurve, kAudioUnitProperty_SpatialMixerDistanceParams,
     kAudioUnitProperty_SpatialMixerEnableHeadTracking, kAudioUnitProperty_SpatialMixerOutputType,
@@ -112,37 +118,34 @@ use objc2_audio_toolbox::{
     kMusicDeviceProperty_SoundBankFSSpec, kMusicDeviceProperty_SoundBankURL,
     kMusicDeviceProperty_StreamFromDisk, kMusicDeviceProperty_SupportsStartStopNote,
 };
-#[allow(deprecated)]
 use objc2_audio_toolbox::{
-    kAUVoiceIOProperty_VoiceProcessingQuality, kAudioUnitProperty_3DMixerDistanceAtten,
-    kAudioUnitProperty_DistanceAttenuationData, kAudioUnitProperty_DopplerShift,
-    kAudioUnitProperty_ReverbPreset,
+    kAudioHardwareServiceDeviceProperty_VirtualMainBalance,
+    kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
 };
 #[allow(deprecated)]
 use objc2_core_audio::kAudioHardwarePropertyProcessIsMaster;
 #[cfg(feature = "process-tap")]
 use objc2_core_audio::kAudioTapPropertyDescription;
 use objc2_core_audio::{
-    AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
-    AudioObjectPropertySelector, kAudioAggregateDevicePropertyActiveSubDeviceList,
-    kAudioAggregateDevicePropertyClockDevice, kAudioAggregateDevicePropertyComposition,
-    kAudioAggregateDevicePropertyFullSubDeviceList, kAudioAggregateDevicePropertyMainSubDevice,
-    kAudioAggregateDevicePropertySubTapList, kAudioAggregateDevicePropertyTapList,
-    kAudioBooleanControlPropertyValue, kAudioBoxPropertyAcquired,
-    kAudioBoxPropertyAcquisitionFailed, kAudioBoxPropertyBoxUID, kAudioBoxPropertyClockDeviceList,
-    kAudioBoxPropertyDeviceList, kAudioBoxPropertyHasAudio, kAudioBoxPropertyHasMIDI,
-    kAudioBoxPropertyHasVideo, kAudioBoxPropertyIsProtected, kAudioBoxPropertyTransportType,
-    kAudioClockDevicePropertyAvailableNominalSampleRates, kAudioClockDevicePropertyClockDomain,
-    kAudioClockDevicePropertyControlList, kAudioClockDevicePropertyDeviceIsAlive,
-    kAudioClockDevicePropertyDeviceIsRunning, kAudioClockDevicePropertyDeviceUID,
-    kAudioClockDevicePropertyLatency, kAudioClockDevicePropertyNominalSampleRate,
-    kAudioClockDevicePropertyTransportType, kAudioControlPropertyElement,
-    kAudioControlPropertyScope, kAudioControlPropertyVariant, kAudioDeviceProcessorOverload,
-    kAudioDevicePropertyActualSampleRate, kAudioDevicePropertyAvailableNominalSampleRates,
-    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyBufferFrameSizeRange,
-    kAudioDevicePropertyBufferSize, kAudioDevicePropertyBufferSizeRange,
-    kAudioDevicePropertyChannelCategoryName, kAudioDevicePropertyChannelName,
-    kAudioDevicePropertyChannelNominalLineLevel,
+    AudioObjectPropertyAddress, AudioObjectPropertyScope, AudioObjectPropertySelector,
+    kAudioAggregateDevicePropertyActiveSubDeviceList, kAudioAggregateDevicePropertyClockDevice,
+    kAudioAggregateDevicePropertyComposition, kAudioAggregateDevicePropertyFullSubDeviceList,
+    kAudioAggregateDevicePropertyMainSubDevice, kAudioAggregateDevicePropertySubTapList,
+    kAudioAggregateDevicePropertyTapList, kAudioBooleanControlPropertyValue,
+    kAudioBoxPropertyAcquired, kAudioBoxPropertyAcquisitionFailed, kAudioBoxPropertyBoxUID,
+    kAudioBoxPropertyClockDeviceList, kAudioBoxPropertyDeviceList, kAudioBoxPropertyHasAudio,
+    kAudioBoxPropertyHasMIDI, kAudioBoxPropertyHasVideo, kAudioBoxPropertyIsProtected,
+    kAudioBoxPropertyTransportType, kAudioClockDevicePropertyAvailableNominalSampleRates,
+    kAudioClockDevicePropertyClockDomain, kAudioClockDevicePropertyControlList,
+    kAudioClockDevicePropertyDeviceIsAlive, kAudioClockDevicePropertyDeviceIsRunning,
+    kAudioClockDevicePropertyDeviceUID, kAudioClockDevicePropertyLatency,
+    kAudioClockDevicePropertyNominalSampleRate, kAudioClockDevicePropertyTransportType,
+    kAudioControlPropertyElement, kAudioControlPropertyScope, kAudioControlPropertyVariant,
+    kAudioDeviceProcessorOverload, kAudioDevicePropertyActualSampleRate,
+    kAudioDevicePropertyAvailableNominalSampleRates, kAudioDevicePropertyBufferFrameSize,
+    kAudioDevicePropertyBufferFrameSizeRange, kAudioDevicePropertyBufferSize,
+    kAudioDevicePropertyBufferSizeRange, kAudioDevicePropertyChannelCategoryName,
+    kAudioDevicePropertyChannelName, kAudioDevicePropertyChannelNominalLineLevel,
     kAudioDevicePropertyChannelNominalLineLevelNameForID,
     kAudioDevicePropertyChannelNominalLineLevelNameForIDCFString,
     kAudioDevicePropertyChannelNominalLineLevels, kAudioDevicePropertyChannelNumberName,
@@ -275,7 +278,8 @@ pub struct ReadWrite;
 ///
 /// Reading one is a compile error:
 ///
-/// ```compile_fail,E0277
+#[cfg_attr(feature = "audio-units", doc = "```compile_fail,E0277")]
+#[cfg_attr(not(feature = "audio-units"), doc = "```ignore")]
 /// use coreaudio::{AudioUnit, MissingElement, UNIT_INPUT_SET_RENDER_CALLBACK};
 ///
 /// fn read(unit: &AudioUnit) {
@@ -369,6 +373,9 @@ pub struct Qualifier {
     /// What `bytes` points to, if anything
     /// A CoreFoundation qualifier (a `CFStringRef`, `CFArrayRef`, ...) is a
     /// pointer: `bytes` holds the pointer, and this holds the object it points to
+    ///
+    /// Only read by units: everything else just needs it to stay alive
+    #[cfg_attr(not(feature = "audio-units"), allow(dead_code))]
     pub(crate) owner: Option<Arc<dyn KeepAlive>>,
 }
 
@@ -382,10 +389,12 @@ pub(crate) trait KeepAlive: Send + Sync {
     /// Tells the value which unit it's about to be given to
     ///
     /// Returning an error refuses the unit, before it sees the value
+    #[cfg(feature = "audio-units")]
     fn attach(&self, _unit: &AudioUnit) -> Result<(), CoreAudioError> {
         Ok(())
     }
 
+    #[cfg(feature = "audio-units")]
     /// Whether CoreAudio is done with the value once the call setting it has
     /// returned
     fn finished(&self) -> bool {
@@ -396,6 +405,7 @@ pub(crate) trait KeepAlive: Send + Sync {
 /// A value that's only held to be dropped later
 struct Held<T> {
     _value: T,
+    #[cfg(feature = "audio-units")]
     /// Whether it has to live as long as the unit it's given to
     for_life: bool,
 }
@@ -407,6 +417,7 @@ unsafe impl<T> Send for Held<T> {}
 unsafe impl<T> Sync for Held<T> {}
 
 impl<T> KeepAlive for Held<T> {
+    #[cfg(feature = "audio-units")]
     fn finished(&self) -> bool {
         !self.for_life
     }
@@ -425,11 +436,13 @@ impl Qualifier {
             bytes,
             Arc::new(Held {
                 _value: value,
+                #[cfg(feature = "audio-units")]
                 for_life: false,
             }),
         )
     }
 
+    #[cfg(feature = "audio-units")]
     /// Data that points into `value`, which a unit may use until it's disposed
     /// of
     pub(crate) fn holding_for_life<T: 'static>(bytes: Vec<u8>, value: T) -> Self {
@@ -5957,10 +5970,10 @@ pub const SYSTEM_PROCESS_IS_MASTER: Property<bool, System, ReadOnly, Silent, NoE
 
 /// The run loop the HAL delivers its notifications on
 ///
-/// Write `None` to let the HAL use a thread of its own
+/// `None` is a thread of the HAL's own
 ///
 /// Deprecated by CoreAudio, with no replacement
-pub const SYSTEM_RUN_LOOP: Property<Option<CFRunLoop>, System, ReadWrite, Silent, NoExtra> =
+pub const SYSTEM_RUN_LOOP: Property<Option<RunLoop>, System, ReadWrite, Silent, NoExtra> =
     Property::new(
         address(
             kAudioHardwarePropertyRunLoop,
@@ -7035,6 +7048,7 @@ pub const STEREO_PAN_CONTROL_CHANNELS: Property<ChannelPair, Control, ReadOnly, 
 // An audio unit is an `AudioUnit` handle instead of an `AudioObjectID`, so these
 // are read and written with `AudioUnitGetProperty` and `AudioUnitSetProperty`
 
+#[cfg(feature = "audio-units")]
 /// The complete state of the audio unit as a preset dictionary
 ///
 /// Save it to keep the unit's settings, and write it back to restore them
@@ -7046,6 +7060,7 @@ pub const UNIT_CLASS_INFO: Property<PropertyList, Unit, ReadWrite, Listenable, N
         encode_dictionary,
     );
 
+#[cfg(feature = "audio-units")]
 /// The complete state of the audio unit as a preset dictionary
 ///
 /// Provide the part as the element
@@ -7060,6 +7075,7 @@ pub const UNIT_PART_CLASS_INFO: Property<PropertyList, Unit, ReadWrite, Listenab
         encode_dictionary,
     );
 
+#[cfg(feature = "audio-units")]
 /// Connects the output of another audio unit to this one
 ///
 /// Provide the bus as the element
@@ -7079,6 +7095,7 @@ pub const UNIT_INPUT_MAKE_CONNECTION: Property<
     encode_unit_connection,
 );
 
+#[cfg(feature = "audio-units")]
 /// The sample rate of the bus
 ///
 /// Provide the bus as the element
@@ -7092,6 +7109,7 @@ pub const UNIT_INPUT_SAMPLE_RATE: Property<f64, Unit, ReadWrite, Listenable, Nee
         encode_f64,
     );
 
+#[cfg(feature = "audio-units")]
 /// The sample rate of the bus
 ///
 /// Provide the bus as the element
@@ -7105,6 +7123,7 @@ pub const UNIT_OUTPUT_SAMPLE_RATE: Property<f64, Unit, ReadWrite, Listenable, Ne
         encode_f64,
     );
 
+#[cfg(feature = "audio-units")]
 /// The IDs of the parameters the audio unit has
 pub const UNIT_PARAMETER_LIST: Property<Vec<u32>, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -7114,6 +7133,7 @@ pub const UNIT_PARAMETER_LIST: Property<Vec<u32>, Unit, ReadOnly, Listenable, No
         encode_vec_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The IDs of the parameters the audio unit has
 ///
 /// Provide the bus as the element
@@ -7127,6 +7147,7 @@ pub const UNIT_INPUT_PARAMETER_LIST: Property<Vec<u32>, Unit, ReadOnly, Listenab
         encode_vec_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The IDs of the parameters the audio unit has
 ///
 /// Provide the bus as the element
@@ -7140,6 +7161,7 @@ pub const UNIT_OUTPUT_PARAMETER_LIST: Property<Vec<u32>, Unit, ReadOnly, Listena
         encode_vec_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The name, unit, range and flags of a parameter
 ///
 /// Provide the parameter ID as the element
@@ -7156,6 +7178,7 @@ pub const UNIT_PARAMETER_INFO: Property<
     encode_unit_parameter_info,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name, unit, range and flags of a parameter
 ///
 /// Provide the parameter ID as the element
@@ -7174,6 +7197,7 @@ pub const UNIT_INPUT_PARAMETER_INFO: Property<
     encode_unit_parameter_info,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name, unit, range and flags of a parameter
 ///
 /// Provide the parameter ID as the element
@@ -7192,6 +7216,7 @@ pub const UNIT_OUTPUT_PARAMETER_INFO: Property<
     encode_unit_parameter_info,
 );
 
+#[cfg(feature = "audio-units")]
 /// The function the audio unit uses for one of the audio unit calls
 ///
 /// Provide the call's selector as the element
@@ -7204,6 +7229,7 @@ pub const UNIT_FAST_DISPATCH: Property<UnitFunctionPointer, Unit, ReadOnly, Sile
         encode_unit_function_pointer,
     );
 
+#[cfg(feature = "audio-units")]
 /// How much of the available render time the audio unit uses, from `0` to `1`
 pub const UNIT_CPU_LOAD: Property<f64, Unit, ReadOnly, Silent, NoExtra> = Property::new(
     address(kAudioUnitProperty_CPULoad, kAudioUnitScope_Global),
@@ -7212,6 +7238,7 @@ pub const UNIT_CPU_LOAD: Property<f64, Unit, ReadOnly, Silent, NoExtra> = Proper
     encode_f64,
 );
 
+#[cfg(feature = "audio-units")]
 /// The format of the audio on the bus
 ///
 /// Provide the bus as the element
@@ -7230,6 +7257,7 @@ pub const UNIT_INPUT_STREAM_FORMAT: Property<
     encode_stream_description,
 );
 
+#[cfg(feature = "audio-units")]
 /// The format of the audio on the bus
 ///
 /// Provide the bus as the element
@@ -7248,6 +7276,7 @@ pub const UNIT_OUTPUT_STREAM_FORMAT: Property<
     encode_stream_description,
 );
 
+#[cfg(feature = "audio-units")]
 /// The number of elements, or buses, in the scope
 ///
 /// Only some audio units allow writing it
@@ -7258,6 +7287,7 @@ pub const UNIT_ELEMENT_COUNT: Property<u32, Unit, ReadWrite, Listenable, NoExtra
     encode_u32,
 );
 
+#[cfg(feature = "audio-units")]
 /// The number of elements, or buses, in the scope
 ///
 /// Only some audio units allow writing it
@@ -7271,6 +7301,7 @@ pub const UNIT_INPUT_ELEMENT_COUNT: Property<u32, Unit, ReadWrite, Listenable, N
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The number of elements, or buses, in the scope
 ///
 /// Only some audio units allow writing it
@@ -7284,6 +7315,7 @@ pub const UNIT_OUTPUT_ELEMENT_COUNT: Property<u32, Unit, ReadWrite, Listenable, 
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The time in seconds the audio unit takes to process its input
 pub const UNIT_LATENCY: Property<f64, Unit, ReadOnly, Listenable, NoExtra> = Property::new(
     address(kAudioUnitProperty_Latency, kAudioUnitScope_Global),
@@ -7292,6 +7324,7 @@ pub const UNIT_LATENCY: Property<f64, Unit, ReadOnly, Listenable, NoExtra> = Pro
     encode_f64,
 );
 
+#[cfg(feature = "audio-units")]
 /// The combinations of input and output channels the audio unit supports
 ///
 /// Negative counts stand for any number of channels
@@ -7311,6 +7344,7 @@ pub const UNIT_SUPPORTED_NUM_CHANNELS: Property<
     encode_vec_channel_support,
 );
 
+#[cfg(feature = "audio-units")]
 /// The most frames the audio unit will be asked to render in one call
 pub const UNIT_MAXIMUM_FRAMES_PER_SLICE: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -7323,6 +7357,7 @@ pub const UNIT_MAXIMUM_FRAMES_PER_SLICE: Property<u32, Unit, ReadWrite, Listenab
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// Memory for the audio unit to use when it pulls input from a callback
 ///
 /// Write-only
@@ -7334,6 +7369,7 @@ pub const UNIT_SET_EXTERNAL_BUFFER: Property<UnitExternalBuffer, Unit, WriteOnly
         encode_unit_external_buffer,
     );
 
+#[cfg(feature = "audio-units")]
 /// The names of each value of an indexed parameter
 ///
 /// Provide the parameter ID as the element
@@ -7354,6 +7390,7 @@ pub const UNIT_PARAMETER_VALUE_STRINGS: Property<
     encode_vec_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The names of each value of an indexed parameter
 ///
 /// Provide the parameter ID as the element
@@ -7376,6 +7413,7 @@ pub const UNIT_INPUT_PARAMETER_VALUE_STRINGS: Property<
     encode_vec_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The names of each value of an indexed parameter
 ///
 /// Provide the parameter ID as the element
@@ -7398,6 +7436,7 @@ pub const UNIT_OUTPUT_PARAMETER_VALUE_STRINGS: Property<
     encode_vec_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The Carbon views the audio unit has
 pub const UNIT_UI_COMPONENT_LIST: Property<
     Vec<ComponentDescription>,
@@ -7415,6 +7454,7 @@ pub const UNIT_UI_COMPONENT_LIST: Property<
     encode_vec_component_description,
 );
 
+#[cfg(feature = "audio-units")]
 /// The Carbon views the audio unit has
 ///
 /// Provide the bus as the element
@@ -7433,6 +7473,7 @@ pub const UNIT_INPUT_UI_COMPONENT_LIST: Property<
     encode_vec_component_description,
 );
 
+#[cfg(feature = "audio-units")]
 /// The Carbon views the audio unit has
 ///
 /// Provide the bus as the element
@@ -7454,6 +7495,7 @@ pub const UNIT_OUTPUT_UI_COMPONENT_LIST: Property<
     encode_vec_component_description,
 );
 
+#[cfg(feature = "audio-units")]
 /// The order of the channels on the bus
 ///
 /// Provide the bus as the element
@@ -7473,6 +7515,7 @@ pub const UNIT_INPUT_AUDIO_CHANNEL_LAYOUT: Property<
     encode_channel_layout,
 );
 
+#[cfg(feature = "audio-units")]
 /// The order of the channels on the bus
 ///
 /// Provide the bus as the element
@@ -7495,6 +7538,7 @@ pub const UNIT_OUTPUT_AUDIO_CHANNEL_LAYOUT: Property<
     encode_channel_layout,
 );
 
+#[cfg(feature = "audio-units")]
 /// The time in seconds until the output is silent after the input ends
 pub const UNIT_TAIL_TIME: Property<f64, Unit, ReadOnly, Listenable, NoExtra> = Property::new(
     address(kAudioUnitProperty_TailTime, kAudioUnitScope_Global),
@@ -7503,6 +7547,7 @@ pub const UNIT_TAIL_TIME: Property<f64, Unit, ReadOnly, Listenable, NoExtra> = P
     encode_f64,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the input passes straight through to the output
 pub const UNIT_BYPASS_EFFECT: Property<bool, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
     address(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global),
@@ -7511,6 +7556,7 @@ pub const UNIT_BYPASS_EFFECT: Property<bool, Unit, ReadWrite, Listenable, NoExtr
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// The `OSStatus` of the last render that failed
 ///
 /// Listen to hear about render errors as they happen
@@ -7522,6 +7568,7 @@ pub const UNIT_LAST_RENDER_ERROR: Property<i32, Unit, ReadOnly, Listenable, NoEx
         encode_i32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The callback that provides input to the bus
 ///
 /// Provide the bus as the element
@@ -7541,6 +7588,7 @@ pub const UNIT_INPUT_SET_RENDER_CALLBACK: Property<
     encode_unit_render_callback,
 );
 
+#[cfg(feature = "audio-units")]
 /// The presets the audio unit comes with
 ///
 /// Write one to `UNIT_PRESENT_PRESET` to use it
@@ -7552,6 +7600,7 @@ pub const UNIT_FACTORY_PRESETS: Property<Vec<UnitPreset>, Unit, ReadOnly, Listen
         encode_vec_unit_preset,
     );
 
+#[cfg(feature = "audio-units")]
 /// Where the host is using the audio unit, such as the name of a track
 pub const UNIT_CONTEXT_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
     address(kAudioUnitProperty_ContextName, kAudioUnitScope_Global),
@@ -7560,6 +7609,7 @@ pub const UNIT_CONTEXT_NAME: Property<String, Unit, ReadWrite, Listenable, NoExt
     encode_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The quality of the rendering, from `0` to `127`
 ///
 /// Lower values use less CPU
@@ -7570,6 +7620,7 @@ pub const UNIT_RENDER_QUALITY: Property<u32, Unit, ReadWrite, Listenable, NoExtr
     encode_u32,
 );
 
+#[cfg(feature = "audio-units")]
 /// The callbacks the audio unit uses to ask the host about beat and transport
 ///
 /// Write-only
@@ -7581,6 +7632,7 @@ pub const UNIT_HOST_CALLBACKS: Property<UnitHostCallbacks, Unit, WriteOnly, Sile
         encode_unit_host_callbacks,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the audio unit processes its input in the same buffer
 pub const UNIT_IN_PLACE_PROCESSING: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -7590,6 +7642,7 @@ pub const UNIT_IN_PLACE_PROCESSING: Property<bool, Unit, ReadWrite, Listenable, 
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The name of the element
 pub const UNIT_ELEMENT_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
     address(kAudioUnitProperty_ElementName, kAudioUnitScope_Global),
@@ -7598,6 +7651,7 @@ pub const UNIT_ELEMENT_NAME: Property<String, Unit, ReadWrite, Listenable, NoExt
     encode_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name of the element
 ///
 /// Provide the bus as the element
@@ -7611,6 +7665,7 @@ pub const UNIT_INPUT_ELEMENT_NAME: Property<String, Unit, ReadWrite, Listenable,
         encode_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// The name of the element
 ///
 /// Provide the bus as the element
@@ -7624,6 +7679,7 @@ pub const UNIT_OUTPUT_ELEMENT_NAME: Property<String, Unit, ReadWrite, Listenable
         encode_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// The bundle and class names of the audio unit's Cocoa views
 pub const UNIT_COCOA_UI: Property<CocoaViewInfo, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -7633,6 +7689,7 @@ pub const UNIT_COCOA_UI: Property<CocoaViewInfo, Unit, ReadOnly, Listenable, NoE
         encode_cocoa_view_info,
     );
 
+#[cfg(feature = "audio-units")]
 /// The channel layouts the bus supports
 ///
 /// Provide the bus as the element
@@ -7655,6 +7712,7 @@ pub const UNIT_INPUT_SUPPORTED_CHANNEL_LAYOUT_TAGS: Property<
     encode_vec_channel_layout_tag,
 );
 
+#[cfg(feature = "audio-units")]
 /// The channel layouts the bus supports
 ///
 /// Provide the bus as the element
@@ -7677,6 +7735,7 @@ pub const UNIT_OUTPUT_SUPPORTED_CHANNEL_LAYOUT_TAGS: Property<
     encode_vec_channel_layout_tag,
 );
 
+#[cfg(feature = "audio-units")]
 /// A shortened name for a parameter
 ///
 /// Use with `translate`, passing the parameter ID and the length you want
@@ -7688,6 +7747,7 @@ pub const UNIT_PARAMETER_ID_NAME: Property<UnitParameterName, Unit, ReadOnly, Si
         encode_unit_parameter_name,
     );
 
+#[cfg(feature = "audio-units")]
 /// A shortened name for a parameter
 ///
 /// Provide the bus as the element
@@ -7707,6 +7767,7 @@ pub const UNIT_INPUT_PARAMETER_ID_NAME: Property<
     encode_unit_parameter_name,
 );
 
+#[cfg(feature = "audio-units")]
 /// A shortened name for a parameter
 ///
 /// Provide the bus as the element
@@ -7726,6 +7787,7 @@ pub const UNIT_OUTPUT_PARAMETER_ID_NAME: Property<
     encode_unit_parameter_name,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name of a group of parameters
 ///
 /// Use with `translate`, passing the clump ID from `PARAMETER_INFO`
@@ -7740,6 +7802,7 @@ pub const UNIT_PARAMETER_CLUMP_NAME: Property<UnitParameterName, Unit, ReadOnly,
         encode_unit_parameter_name,
     );
 
+#[cfg(feature = "audio-units")]
 /// The name of a group of parameters
 ///
 /// Provide the bus as the element
@@ -7759,6 +7822,7 @@ pub const UNIT_INPUT_PARAMETER_CLUMP_NAME: Property<
     encode_unit_parameter_name,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name of a group of parameters
 ///
 /// Provide the bus as the element
@@ -7781,6 +7845,7 @@ pub const UNIT_OUTPUT_PARAMETER_CLUMP_NAME: Property<
     encode_unit_parameter_name,
 );
 
+#[cfg(feature = "audio-units")]
 /// The preset the audio unit is using
 ///
 /// Negative preset numbers are user presets
@@ -7792,6 +7857,7 @@ pub const UNIT_PRESENT_PRESET: Property<UnitPreset, Unit, ReadWrite, Listenable,
         encode_unit_preset,
     );
 
+#[cfg(feature = "audio-units")]
 /// The preset the audio unit is using
 ///
 /// Provide the part as the element
@@ -7806,6 +7872,7 @@ pub const UNIT_PART_PRESENT_PRESET: Property<UnitPreset, Unit, ReadWrite, Listen
         encode_unit_preset,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the audio unit is rendering offline, such as to a file
 pub const UNIT_OFFLINE_RENDER: Property<bool, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
     address(kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global),
@@ -7814,6 +7881,7 @@ pub const UNIT_OFFLINE_RENDER: Property<bool, Unit, ReadWrite, Listenable, NoExt
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// The text to display for a value of a parameter
 ///
 /// Use with `translate`, passing the parameter ID and value
@@ -7834,6 +7902,7 @@ pub const UNIT_PARAMETER_STRING_FROM_VALUE: Property<
     encode_unit_parameter_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The text to display for a value of a parameter
 ///
 /// Provide the bus as the element
@@ -7857,6 +7926,7 @@ pub const UNIT_INPUT_PARAMETER_STRING_FROM_VALUE: Property<
     encode_unit_parameter_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The text to display for a value of a parameter
 ///
 /// Provide the bus as the element
@@ -7880,6 +7950,7 @@ pub const UNIT_OUTPUT_PARAMETER_STRING_FROM_VALUE: Property<
     encode_unit_parameter_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The value of a parameter from its display text
 ///
 /// Use with `translate`, passing the parameter ID and text
@@ -7899,6 +7970,7 @@ pub const UNIT_PARAMETER_VALUE_FROM_STRING: Property<
     encode_unit_parameter_value,
 );
 
+#[cfg(feature = "audio-units")]
 /// The value of a parameter from its display text
 ///
 /// Provide the bus as the element
@@ -7921,6 +7993,7 @@ pub const UNIT_INPUT_PARAMETER_VALUE_FROM_STRING: Property<
     encode_unit_parameter_value,
 );
 
+#[cfg(feature = "audio-units")]
 /// The value of a parameter from its display text
 ///
 /// Provide the bus as the element
@@ -7943,6 +8016,7 @@ pub const UNIT_OUTPUT_PARAMETER_VALUE_FROM_STRING: Property<
     encode_unit_parameter_value,
 );
 
+#[cfg(feature = "audio-units")]
 /// The path of the audio unit's icon
 pub const UNIT_ICON_LOCATION: Property<PathBuf, Unit, ReadOnly, Silent, NoExtra> = Property::new(
     address(kAudioUnitProperty_IconLocation, kAudioUnitScope_Global),
@@ -7951,6 +8025,7 @@ pub const UNIT_ICON_LOCATION: Property<PathBuf, Unit, ReadOnly, Silent, NoExtra>
     encode_path,
 );
 
+#[cfg(feature = "audio-units")]
 /// The time in seconds between the audio on the bus and it being captured or
 /// heard
 ///
@@ -7970,6 +8045,7 @@ pub const UNIT_INPUT_PRESENTATION_LATENCY: Property<f64, Unit, WriteOnly, Silent
         encode_f64,
     );
 
+#[cfg(feature = "audio-units")]
 /// The time in seconds between the audio on the bus and it being captured or
 /// heard
 ///
@@ -7989,6 +8065,7 @@ pub const UNIT_OUTPUT_PRESENTATION_LATENCY: Property<f64, Unit, WriteOnly, Silen
         encode_f64,
     );
 
+#[cfg(feature = "audio-units")]
 /// The parameters that change along with a meta parameter
 pub const UNIT_DEPENDENT_PARAMETERS: Property<
     Vec<DependentParameter>,
@@ -8006,6 +8083,7 @@ pub const UNIT_DEPENDENT_PARAMETERS: Property<
     encode_vec_dependent_parameter,
 );
 
+#[cfg(feature = "audio-units")]
 /// The parameters that change along with a meta parameter
 ///
 /// Provide the bus as the element
@@ -8027,6 +8105,7 @@ pub const UNIT_INPUT_DEPENDENT_PARAMETERS: Property<
     encode_vec_dependent_parameter,
 );
 
+#[cfg(feature = "audio-units")]
 /// The parameters that change along with a meta parameter
 ///
 /// Provide the bus as the element
@@ -8048,6 +8127,7 @@ pub const UNIT_OUTPUT_DEPENDENT_PARAMETERS: Property<
     encode_vec_dependent_parameter,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name and version of the app hosting the audio unit
 ///
 /// Set it as early as possible
@@ -8060,6 +8140,7 @@ pub const UNIT_HOST_IDENTIFIER: Property<UnitHostIdentifier, Unit, WriteOnly, Si
         encode_unit_host_identifier,
     );
 
+#[cfg(feature = "audio-units")]
 /// The names of the MIDI outputs the audio unit has
 pub const UNIT_MIDI_OUTPUT_CALLBACK_INFO: Property<
     Vec<String>,
@@ -8077,6 +8158,7 @@ pub const UNIT_MIDI_OUTPUT_CALLBACK_INFO: Property<
     encode_vec_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// The callback that receives MIDI from the audio unit
 ///
 /// Write-only
@@ -8096,6 +8178,7 @@ pub const UNIT_MIDI_OUTPUT_CALLBACK: Property<
     encode_midi_output_callback,
 );
 
+#[cfg(feature = "audio-units")]
 /// The callback told which input samples ended up in each render's output
 ///
 /// Only useful for units that change time, such as varispeed
@@ -8116,6 +8199,7 @@ pub const UNIT_INPUT_SAMPLES_IN_OUTPUT: Property<
     encode_input_samples_in_output_callback,
 );
 
+#[cfg(feature = "audio-units")]
 /// The complete state of the audio unit as saved in a document
 ///
 /// When opening a document, try this first and fall back to
@@ -8136,6 +8220,7 @@ pub const UNIT_CLASS_INFO_FROM_DOCUMENT: Property<
     encode_dictionary,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the bus allocates its own buffer
 ///
 /// Provide the bus as the element
@@ -8158,6 +8243,7 @@ pub const UNIT_INPUT_SHOULD_ALLOCATE_BUFFER: Property<
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the bus allocates its own buffer
 ///
 /// Provide the bus as the element
@@ -8180,6 +8266,7 @@ pub const UNIT_OUTPUT_SHOULD_ALLOCATE_BUFFER: Property<
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// The frequency response of the audio unit, for drawing a graph
 ///
 /// Use with `translate`, passing up to 1024 frequencies to measure
@@ -8196,6 +8283,7 @@ pub const UNIT_FREQUENCY_RESPONSE: Property<
     encode_vec_frequency_response_bin,
 );
 
+#[cfg(feature = "audio-units")]
 /// The frequency response of the audio unit, for drawing a graph
 ///
 /// Provide the bus as the element
@@ -8215,6 +8303,7 @@ pub const UNIT_INPUT_FREQUENCY_RESPONSE: Property<
     encode_vec_frequency_response_bin,
 );
 
+#[cfg(feature = "audio-units")]
 /// The frequency response of the audio unit, for drawing a graph
 ///
 /// Provide the bus as the element
@@ -8234,6 +8323,7 @@ pub const UNIT_OUTPUT_FREQUENCY_RESPONSE: Property<
     encode_vec_frequency_response_bin,
 );
 
+#[cfg(feature = "audio-units")]
 /// How often and for how long to plot a parameter's history
 pub const UNIT_PARAMETER_HISTORY_INFO: Property<
     UnitParameterHistory,
@@ -8251,6 +8341,7 @@ pub const UNIT_PARAMETER_HISTORY_INFO: Property<
     encode_unit_parameter_history,
 );
 
+#[cfg(feature = "audio-units")]
 /// A name the host gives this instance of the audio unit
 pub const UNIT_NICK_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
     address(kAudioUnitProperty_NickName, kAudioUnitScope_Global),
@@ -8259,6 +8350,7 @@ pub const UNIT_NICK_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra>
     encode_string,
 );
 
+#[cfg(feature = "audio-units")]
 /// Asks a version 3 audio unit for its view controller
 ///
 /// Write-only
@@ -8278,6 +8370,7 @@ pub const UNIT_REQUEST_VIEW_CONTROLLER: Property<
     encode_view_controller_request,
 );
 
+#[cfg(feature = "audio-units")]
 /// The most important parameters of the audio unit
 ///
 /// The size of the buffer decides how many are returned
@@ -8297,6 +8390,7 @@ pub const UNIT_PARAMETERS_FOR_OVERVIEW: Property<
     encode_vec_unit_parameter,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the audio unit supports MIDI Polyphonic Expression
 pub const UNIT_SUPPORTS_MPE: Property<bool, Unit, ReadOnly, Silent, NoExtra> = Property::new(
     address(kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Global),
@@ -8305,6 +8399,7 @@ pub const UNIT_SUPPORTS_MPE: Property<bool, Unit, ReadOnly, Silent, NoExtra> = P
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// The block the system calls when the render context changes
 ///
 /// Only for the system: hosts must not call it
@@ -8324,6 +8419,7 @@ pub const UNIT_RENDER_CONTEXT_OBSERVER: Property<
     encode_render_context_observer,
 );
 
+#[cfg(feature = "audio-units")]
 /// The sample time of the most recent render
 pub const UNIT_LAST_RENDER_SAMPLE_TIME: Property<f64, Unit, ReadOnly, Silent, NoExtra> =
     Property::new(
@@ -8336,6 +8432,7 @@ pub const UNIT_LAST_RENDER_SAMPLE_TIME: Property<f64, Unit, ReadOnly, Silent, No
         encode_f64,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the audio unit runs in another process
 pub const UNIT_LOADED_OUT_OF_PROCESS: Property<bool, Unit, ReadOnly, Silent, NoExtra> =
     Property::new(
@@ -8348,6 +8445,7 @@ pub const UNIT_LOADED_OUT_OF_PROCESS: Property<bool, Unit, ReadOnly, Silent, NoE
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The block that receives MIDI event lists from the audio unit
 ///
 /// Set `UNIT_HOST_MIDI_PROTOCOL` first, then this, then initialise the unit
@@ -8368,6 +8466,7 @@ pub const UNIT_MIDI_OUTPUT_EVENT_LIST_CALLBACK: Property<
     encode_midi_event_list_callback,
 );
 
+#[cfg(feature = "audio-units")]
 /// The MIDI protocol the audio unit receives
 pub const UNIT_MIDI_PROTOCOL: Property<MIDIProtocol, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -8380,6 +8479,7 @@ pub const UNIT_MIDI_PROTOCOL: Property<MIDIProtocol, Unit, ReadOnly, Listenable,
         encode_midi_protocol,
     );
 
+#[cfg(feature = "audio-units")]
 /// The MIDI protocol the host wants to receive
 ///
 /// Can't be changed while the audio unit is initialised
@@ -8392,6 +8492,7 @@ pub const UNIT_HOST_MIDI_PROTOCOL: Property<MIDIProtocol, Unit, WriteOnly, Silen
         encode_midi_protocol,
     );
 
+#[cfg(feature = "audio-units")]
 /// How large the audio unit's MIDI output buffer should be
 pub const UNIT_MIDI_OUTPUT_BUFFER_SIZE_HINT: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -8404,6 +8505,7 @@ pub const UNIT_MIDI_OUTPUT_BUFFER_SIZE_HINT: Property<u32, Unit, ReadWrite, List
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The block that receives remote control events from a node app
 ///
 /// Inter-app audio is an iOS feature, so this does nothing useful on macOS
@@ -8424,6 +8526,7 @@ pub const UNIT_REMOTE_CONTROL_EVENT_LISTENER: Property<
     encode_remote_control_event_listener,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the audio unit is connected to another app
 ///
 /// Inter-app audio is an iOS feature, so this does nothing useful on macOS
@@ -8438,6 +8541,7 @@ pub const UNIT_IS_INTER_APP_CONNECTED: Property<bool, Unit, ReadOnly, Listenable
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The URL that opens the app at the other end of the connection
 ///
 /// Inter-app audio is an iOS feature, so this does nothing useful on macOS
@@ -8451,6 +8555,7 @@ pub const UNIT_PEER_URL: Property<String, Unit, ReadOnly, Silent, NoExtra> = Pro
 // ---- Audio unit MIDI mapping constants ----
 // Properties of music effects and instruments
 
+#[cfg(feature = "audio-units")]
 /// Every mapping from a MIDI message to a parameter
 ///
 /// Writing replaces all existing mappings
@@ -8470,6 +8575,7 @@ pub const UNIT_ALL_PARAMETER_MIDI_MAPPINGS: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Every mapping from a MIDI message to a parameter
 ///
 /// Provide the bus as the element
@@ -8492,6 +8598,7 @@ pub const UNIT_INPUT_ALL_PARAMETER_MIDI_MAPPINGS: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Every mapping from a MIDI message to a parameter
 ///
 /// Provide the bus as the element
@@ -8514,6 +8621,7 @@ pub const UNIT_OUTPUT_ALL_PARAMETER_MIDI_MAPPINGS: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Adds mappings from MIDI messages to parameters
 ///
 /// A parameter only has one mapping, so adding another replaces it
@@ -8534,6 +8642,7 @@ pub const UNIT_ADD_PARAMETER_MIDI_MAPPING: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Adds mappings from MIDI messages to parameters
 ///
 /// Provide the bus as the element
@@ -8557,6 +8666,7 @@ pub const UNIT_INPUT_ADD_PARAMETER_MIDI_MAPPING: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Adds mappings from MIDI messages to parameters
 ///
 /// Provide the bus as the element
@@ -8580,6 +8690,7 @@ pub const UNIT_OUTPUT_ADD_PARAMETER_MIDI_MAPPING: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Removes mappings from MIDI messages to parameters
 ///
 /// Mappings that don't exist are ignored
@@ -8600,6 +8711,7 @@ pub const UNIT_REMOVE_PARAMETER_MIDI_MAPPING: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Removes mappings from MIDI messages to parameters
 ///
 /// Provide the bus as the element
@@ -8623,6 +8735,7 @@ pub const UNIT_INPUT_REMOVE_PARAMETER_MIDI_MAPPING: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Removes mappings from MIDI messages to parameters
 ///
 /// Provide the bus as the element
@@ -8646,6 +8759,7 @@ pub const UNIT_OUTPUT_REMOVE_PARAMETER_MIDI_MAPPING: Property<
     encode_vec_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Maps the next MIDI message to a parameter
 ///
 /// Listen to know when the mapping is made, then read it back
@@ -8666,6 +8780,7 @@ pub const UNIT_HOT_MAP_PARAMETER_MIDI_MAPPING: Property<
     encode_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Maps the next MIDI message to a parameter
 ///
 /// Provide the bus as the element
@@ -8689,6 +8804,7 @@ pub const UNIT_INPUT_HOT_MAP_PARAMETER_MIDI_MAPPING: Property<
     encode_parameter_midi_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// Maps the next MIDI message to a parameter
 ///
 /// Provide the bus as the element
@@ -8715,6 +8831,7 @@ pub const UNIT_OUTPUT_HOT_MAP_PARAMETER_MIDI_MAPPING: Property<
 // ---- Music device constants ----
 // Properties of instrument units
 
+#[cfg(feature = "audio-units")]
 /// The path of the XML file describing the instrument
 pub const MUSIC_DEVICE_MIDI_XML_NAMES: Property<PathBuf, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -8724,6 +8841,7 @@ pub const MUSIC_DEVICE_MIDI_XML_NAMES: Property<PathBuf, Unit, ReadOnly, Listena
         encode_path,
     );
 
+#[cfg(feature = "audio-units")]
 /// The group a part is assigned to
 ///
 /// Provide the part as the element
@@ -8735,6 +8853,7 @@ pub const MUSIC_DEVICE_PART_GROUP: Property<u32, Unit, ReadWrite, Listenable, Ne
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether events say if they are realtime or scheduled ahead of time
 ///
 /// Changes the sample offset of every event into a bit field
@@ -8750,6 +8869,7 @@ pub const MUSIC_DEVICE_DUAL_SCHEDULING_MODE: Property<bool, Unit, WriteOnly, Sil
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the instrument supports starting and stopping individual notes
 pub const MUSIC_DEVICE_SUPPORTS_START_STOP_NOTE: Property<bool, Unit, ReadOnly, Silent, NoExtra> =
     Property::new(
@@ -8762,6 +8882,7 @@ pub const MUSIC_DEVICE_SUPPORTS_START_STOP_NOTE: Property<bool, Unit, ReadOnly, 
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The number of instruments in the loaded sound bank
 ///
 /// `0` for instruments that only have one sound
@@ -8773,6 +8894,7 @@ pub const MUSIC_DEVICE_INSTRUMENT_COUNT: Property<u32, Unit, ReadOnly, Listenabl
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The ID of an instrument in the loaded sound bank
 ///
 /// Provide the index of the instrument as the element, up to
@@ -8788,6 +8910,7 @@ pub const MUSIC_DEVICE_INSTRUMENT_NUMBER: Property<u32, Unit, ReadOnly, Silent, 
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The name of an instrument in the loaded sound bank
 ///
 /// Provide the ID from `MUSIC_DEVICE_INSTRUMENT_NUMBER` as the element
@@ -8799,6 +8922,7 @@ pub const MUSIC_DEVICE_INSTRUMENT_NAME: Property<String, Unit, ReadOnly, Silent,
         encode_c_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// The name of the loaded sound bank
 pub const MUSIC_DEVICE_BANK_NAME: Property<String, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -8808,6 +8932,7 @@ pub const MUSIC_DEVICE_BANK_NAME: Property<String, Unit, ReadOnly, Listenable, N
         encode_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// The path of the loaded sound bank
 ///
 /// Documented as read-only on `DLSMusicDevice` and writeable on `AUMIDISynth`
@@ -8819,6 +8944,7 @@ pub const MUSIC_DEVICE_SOUND_BANK_URL: Property<PathBuf, Unit, ReadWrite, Listen
         encode_path,
     );
 
+#[cfg(feature = "audio-units")]
 /// The contents of a sound bank to load from memory
 pub const MUSIC_DEVICE_SOUND_BANK_DATA: Property<Vec<u8>, Unit, ReadWrite, Silent, NoExtra> =
     Property::new(
@@ -8828,6 +8954,7 @@ pub const MUSIC_DEVICE_SOUND_BANK_DATA: Property<Vec<u8>, Unit, ReadWrite, Silen
         encode_bytes,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether samples are streamed from disk instead of loaded into memory
 pub const MUSIC_DEVICE_STREAM_FROM_DISK: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -8837,6 +8964,7 @@ pub const MUSIC_DEVICE_STREAM_FROM_DISK: Property<bool, Unit, ReadWrite, Listena
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The raw `FSRef` of the sound bank
 ///
 /// Use `MUSIC_DEVICE_SOUND_BANK_URL` instead
@@ -8848,6 +8976,7 @@ pub const MUSIC_DEVICE_SOUND_BANK_FS_REF: Property<Vec<u8>, Unit, ReadWrite, Lis
         encode_bytes,
     );
 
+#[cfg(feature = "audio-units")]
 /// The output bus a group plays through
 ///
 /// Provide the group as the element
@@ -8861,6 +8990,7 @@ pub const MUSIC_DEVICE_GROUP_OUTPUT_BUS: Property<u32, Unit, ReadWrite, Listenab
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The raw `FSSpec` of the sound bank
 ///
 /// Deprecated by CoreAudio: use `MUSIC_DEVICE_SOUND_BANK_URL` instead
@@ -8872,6 +9002,7 @@ pub const MUSIC_DEVICE_SOUND_BANK_FS_SPEC: Property<Vec<u8>, Unit, ReadWrite, Li
         encode_bytes,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether program changes load instruments instead of switching to them
 ///
 /// Turn it off again before starting playback
@@ -8884,6 +9015,7 @@ pub const MIDI_SYNTH_ENABLE_PRELOAD: Property<bool, Unit, WriteOnly, Silent, NoE
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Loads an instrument into the sampler from a file
 ///
 /// Write-only
@@ -8895,6 +9027,7 @@ pub const SAMPLER_LOAD_INSTRUMENT: Property<SamplerInstrument, Unit, WriteOnly, 
         encode_sampler_instrument,
     );
 
+#[cfg(feature = "audio-units")]
 /// Makes a new sampler preset from audio files
 ///
 /// Clears the previous preset
@@ -8907,6 +9040,7 @@ pub const SAMPLER_LOAD_AUDIO_FILES: Property<Vec<PathBuf>, Unit, WriteOnly, Sile
         encode_vec_path,
     );
 
+#[cfg(feature = "audio-units")]
 /// Loads a preset from a sound bank into the sampler
 ///
 /// Write-only
@@ -8930,6 +9064,7 @@ pub const SAMPLER_LOAD_PRESET_FROM_BANK: Property<
 
 // ---- Offline, panner and migration unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// The number of input samples to process
 ///
 /// Writing it resets the audio unit
@@ -8941,6 +9076,7 @@ pub const OFFLINE_UNIT_INPUT_SIZE: Property<u64, Unit, ReadWrite, Listenable, No
         encode_u64,
     );
 
+#[cfg(feature = "audio-units")]
 /// An estimate of the number of samples the audio unit will output
 ///
 /// Only valid once `OFFLINE_UNIT_INPUT_SIZE` is set
@@ -8952,6 +9088,7 @@ pub const OFFLINE_UNIT_OUTPUT_SIZE: Property<u64, Unit, ReadOnly, Listenable, No
         encode_u64,
     );
 
+#[cfg(feature = "audio-units")]
 /// The sample processing starts from
 pub const OFFLINE_UNIT_START_OFFSET: Property<u64, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -8964,6 +9101,7 @@ pub const OFFLINE_UNIT_START_OFFSET: Property<u64, Unit, ReadWrite, Listenable, 
         encode_u64,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the audio unit needs to look through its input before processing
 pub const OFFLINE_UNIT_PREFLIGHT_REQUIREMENTS: Property<
     OfflinePreflight,
@@ -8981,6 +9119,7 @@ pub const OFFLINE_UNIT_PREFLIGHT_REQUIREMENTS: Property<
     encode_offline_preflight,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name of the preflight operation, to show to the user
 pub const OFFLINE_UNIT_PREFLIGHT_NAME: Property<String, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -8993,6 +9132,7 @@ pub const OFFLINE_UNIT_PREFLIGHT_NAME: Property<String, Unit, ReadOnly, Listenab
         encode_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// The gain of a panner at different distances
 ///
 /// Deprecated by CoreAudio, with no replacement
@@ -9013,6 +9153,7 @@ pub const PANNER_DISTANCE_ATTENUATION_DATA: Property<
     encode_vec_distance_attenuation,
 );
 
+#[cfg(feature = "audio-units")]
 /// The other plug-ins whose settings the audio unit can take over
 pub const MIGRATE_FROM_PLUGIN: Property<
     Vec<OtherPluginDescription>,
@@ -9027,6 +9168,7 @@ pub const MIGRATE_FROM_PLUGIN: Property<
     encode_vec_other_plugin_description,
 );
 
+#[cfg(feature = "audio-units")]
 /// Converts a parameter value of another plug-in to one of this audio unit
 ///
 /// Use with `translate`, passing the other plug-in's parameter and value
@@ -9048,6 +9190,7 @@ pub const MIGRATE_OLD_AUTOMATION: Property<
 
 // ---- Output and converter unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// The algorithm used to convert between sample rates
 pub const CONVERTER_SAMPLE_RATE_CONVERTER_COMPLEXITY: Property<
     SampleRateConverterComplexity,
@@ -9065,6 +9208,7 @@ pub const CONVERTER_SAMPLE_RATE_CONVERTER_COMPLEXITY: Property<
     encode_sample_rate_converter_complexity,
 );
 
+#[cfg(feature = "audio-units")]
 /// The `AudioObjectID` of the device the unit plays to or records from
 pub const OUTPUT_UNIT_CURRENT_DEVICE: Property<
     AudioObjectID,
@@ -9082,6 +9226,7 @@ pub const OUTPUT_UNIT_CURRENT_DEVICE: Property<
     encode_audio_object_id,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit is running
 pub const OUTPUT_UNIT_IS_RUNNING: Property<bool, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -9091,6 +9236,7 @@ pub const OUTPUT_UNIT_IS_RUNNING: Property<bool, Unit, ReadOnly, Listenable, NoE
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The source channel used for each destination channel
 ///
 /// Provide the bus as the element
@@ -9110,6 +9256,7 @@ pub const OUTPUT_UNIT_INPUT_CHANNEL_MAP: Property<
     encode_vec_i32,
 );
 
+#[cfg(feature = "audio-units")]
 /// The source channel used for each destination channel
 ///
 /// Provide the bus as the element
@@ -9129,6 +9276,7 @@ pub const OUTPUT_UNIT_OUTPUT_CHANNEL_MAP: Property<
     encode_vec_i32,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit records from its device
 ///
 /// Input is always on element `1`
@@ -9146,6 +9294,7 @@ pub const OUTPUT_UNIT_INPUT_ENABLE_IO: Property<bool, Unit, ReadWrite, Listenabl
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit plays to its device
 ///
 /// Output is always on element `0`
@@ -9159,6 +9308,7 @@ pub const OUTPUT_UNIT_OUTPUT_ENABLE_IO: Property<bool, Unit, ReadWrite, Listenab
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit's device has input streams
 ///
 /// Input is always on element `1`
@@ -9176,6 +9326,7 @@ pub const OUTPUT_UNIT_INPUT_HAS_IO: Property<bool, Unit, ReadOnly, Listenable, N
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit's device has output streams
 ///
 /// Output is always on element `0`
@@ -9189,6 +9340,7 @@ pub const OUTPUT_UNIT_OUTPUT_HAS_IO: Property<bool, Unit, ReadOnly, Listenable, 
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The time the next start happens at
 ///
 /// Only applies to one start
@@ -9201,6 +9353,7 @@ pub const OUTPUT_UNIT_START_TIME: Property<UnitStartTime, Unit, WriteOnly, Silen
         encode_unit_start_time,
     );
 
+#[cfg(feature = "audio-units")]
 /// The callback told when input is available
 ///
 /// The callback gets no audio: call `AudioUnitRender` to fetch it
@@ -9221,6 +9374,7 @@ pub const OUTPUT_UNIT_SET_INPUT_CALLBACK: Property<
     encode_unit_render_callback,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether timestamps start from `0` instead of using the device's
 pub const OUTPUT_UNIT_START_TIMESTAMPS_AT_ZERO: Property<
     bool,
@@ -9238,6 +9392,7 @@ pub const OUTPUT_UNIT_START_TIMESTAMPS_AT_ZERO: Property<
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// The OS workgroup the unit's I/O thread belongs to
 pub const OUTPUT_UNIT_OS_WORKGROUP: Property<OSWorkgroup, Unit, ReadOnly, Listenable, NoExtra> =
     Property::new(
@@ -9247,6 +9402,7 @@ pub const OUTPUT_UNIT_OS_WORKGROUP: Property<OSWorkgroup, Unit, ReadOnly, Listen
         encode_os_workgroup,
     );
 
+#[cfg(feature = "audio-units")]
 /// The callbacks that receive MIDI from the host app
 ///
 /// Inter-app audio is an iOS feature, so this does nothing useful on macOS
@@ -9262,6 +9418,7 @@ pub const OUTPUT_UNIT_MIDI_CALLBACKS: Property<MIDICallbacks, Unit, WriteOnly, S
         encode_midi_callbacks,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the host app receives remote control events
 ///
 /// Inter-app audio is an iOS feature, so this does nothing useful on macOS
@@ -9281,6 +9438,7 @@ pub const OUTPUT_UNIT_HOST_RECEIVES_REMOTE_CONTROL_EVENTS: Property<
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// Sends a remote control event to the host app
 ///
 /// Write-only
@@ -9301,6 +9459,7 @@ pub const OUTPUT_UNIT_REMOTE_CONTROL_TO_HOST: Property<
     encode_remote_control_event,
 );
 
+#[cfg(feature = "audio-units")]
 /// Notifies that the host app started or stopped playing or recording
 ///
 /// The value is always `0`, so only listen to it
@@ -9316,6 +9475,7 @@ pub const OUTPUT_UNIT_HOST_TRANSPORT_STATE: Property<u32, Unit, ReadOnly, Listen
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The component description the host app used to connect
 ///
 /// Inter-app audio is an iOS feature, so this does nothing useful on macOS
@@ -9337,6 +9497,7 @@ pub const OUTPUT_UNIT_NODE_COMPONENT_DESCRIPTION: Property<
 
 // ---- Voice processing unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// Whether the microphone skips voice processing
 ///
 /// Voice Isolation and Wide Spectrum take priority over it
@@ -9350,6 +9511,7 @@ pub const VOICE_UNIT_BYPASS: Property<bool, Unit, ReadWrite, Listenable, NoExtra
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the microphone's gain is adjusted automatically
 pub const VOICE_UNIT_ENABLE_AGC: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -9362,6 +9524,7 @@ pub const VOICE_UNIT_ENABLE_AGC: Property<bool, Unit, ReadWrite, Listenable, NoE
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the processed microphone signal is muted
 pub const VOICE_UNIT_MUTE_OUTPUT: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -9371,6 +9534,7 @@ pub const VOICE_UNIT_MUTE_OUTPUT: Property<bool, Unit, ReadWrite, Listenable, No
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The block told when someone starts or stops talking while muted
 /// (macOS 14.0+)
 ///
@@ -9392,6 +9556,7 @@ pub const VOICE_UNIT_MUTED_SPEECH_ACTIVITY_LISTENER: Property<
     encode_muted_speech_activity_listener,
 );
 
+#[cfg(feature = "audio-units")]
 /// How much other audio is turned down during voice chat (macOS 14.0+)
 pub const VOICE_UNIT_OTHER_AUDIO_DUCKING: Property<
     DuckingConfiguration,
@@ -9409,6 +9574,7 @@ pub const VOICE_UNIT_OTHER_AUDIO_DUCKING: Property<
     encode_ducking_configuration,
 );
 
+#[cfg(feature = "audio-units")]
 /// The quality of the voice processing, from `0` to `127`
 ///
 /// Deprecated by CoreAudio, with no replacement
@@ -9425,6 +9591,7 @@ pub const VOICE_UNIT_QUALITY: Property<u32, Unit, ReadWrite, Listenable, NoExtra
 
 // ---- EQ and mixer unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// The number of bands in the equaliser
 ///
 /// Can't be changed while the unit is initialised
@@ -9436,6 +9603,7 @@ pub const EQ_UNIT_NUMBER_OF_BANDS: Property<u32, Unit, ReadWrite, Listenable, No
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The most bands the equaliser can have
 pub const EQ_UNIT_MAX_NUMBER_OF_BANDS: Property<u32, Unit, ReadOnly, Silent, NoExtra> =
     Property::new(
@@ -9445,6 +9613,7 @@ pub const EQ_UNIT_MAX_NUMBER_OF_BANDS: Property<u32, Unit, ReadOnly, Silent, NoE
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The filter coefficients of the equaliser, five for each band
 pub const EQ_UNIT_BIQUAD_COEFFICIENTS: Property<Vec<f64>, Unit, ReadOnly, Silent, NoExtra> =
     Property::new(
@@ -9457,6 +9626,7 @@ pub const EQ_UNIT_BIQUAD_COEFFICIENTS: Property<Vec<f64>, Unit, ReadOnly, Silent
         encode_vec_f64,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the mixer measures levels
 pub const MIXER_UNIT_METERING_MODE: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -9466,6 +9636,7 @@ pub const MIXER_UNIT_METERING_MODE: Property<bool, Unit, ReadWrite, Listenable, 
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the mixer measures levels
 ///
 /// Provide the bus as the element
@@ -9479,6 +9650,7 @@ pub const MIXER_UNIT_INPUT_METERING_MODE: Property<bool, Unit, ReadWrite, Listen
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the mixer measures levels
 ///
 /// Provide the bus as the element
@@ -9497,6 +9669,7 @@ pub const MIXER_UNIT_OUTPUT_METERING_MODE: Property<
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// Every volume of a matrix mixer
 ///
 /// Holds one more row and column than `MIXER_UNIT_MATRIX_DIMENSIONS`:
@@ -9510,6 +9683,7 @@ pub const MIXER_UNIT_MATRIX_LEVELS: Property<Vec<f32>, Unit, ReadWrite, Silent, 
         encode_vec_f32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The volume from each input channel to each output channel of a
 /// multichannel mixer
 ///
@@ -9524,6 +9698,7 @@ pub const MIXER_UNIT_INPUT_MATRIX_LEVELS: Property<Vec<f32>, Unit, ReadWrite, Si
         encode_vec_f32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The number of input and output channels of a matrix mixer
 pub const MIXER_UNIT_MATRIX_DIMENSIONS: Property<
     MatrixDimensions,
@@ -9538,6 +9713,7 @@ pub const MIXER_UNIT_MATRIX_DIMENSIONS: Property<
     encode_matrix_dimensions,
 );
 
+#[cfg(feature = "audio-units")]
 /// The peak since the last read, and whether any sample was infinite or not a
 /// number
 pub const MIXER_UNIT_METER_CLIPPING: Property<MeterClipping, Unit, ReadOnly, Silent, NoExtra> =
@@ -9548,6 +9724,7 @@ pub const MIXER_UNIT_METER_CLIPPING: Property<MeterClipping, Unit, ReadOnly, Sil
         encode_meter_clipping,
     );
 
+#[cfg(feature = "audio-units")]
 /// The timestamp that keeps a bus's sample times continuous
 ///
 /// Provide the bus as the element
@@ -9568,6 +9745,7 @@ pub const MIXER_UNIT_INPUT_ANCHOR_TIME_STAMP: Property<Time, Unit, ReadWrite, Si
 
 // ---- Spatial mixer and audio mix unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// The kind of room the reverb simulates
 pub const SPATIAL_MIXER_REVERB_ROOM_TYPE: Property<
     ReverbRoomType,
@@ -9582,6 +9760,7 @@ pub const SPATIAL_MIXER_REVERB_ROOM_TYPE: Property<
     encode_reverb_room_type,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit uses its own reverb
 ///
 /// Music devices have it too
@@ -9596,6 +9775,7 @@ pub const SPATIAL_MIXER_USES_INTERNAL_REVERB: Property<bool, Unit, ReadWrite, Li
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The algorithm that places the bus in space
 ///
 /// Provide the bus as the element
@@ -9617,6 +9797,7 @@ pub const SPATIAL_MIXER_INPUT_SPATIALIZATION_ALGORITHM: Property<
     encode_spatialization_algorithm,
 );
 
+#[cfg(feature = "audio-units")]
 /// Which extra effects are rendered for the bus
 ///
 /// Also the rendering flags of the deprecated 3D mixer, which has more of them
@@ -9639,6 +9820,7 @@ pub const SPATIAL_MIXER_INPUT_RENDERING_FLAGS: Property<
     encode_spatial_mixer_rendering_flags,
 );
 
+#[cfg(feature = "audio-units")]
 /// How the channels of the bus are rendered
 ///
 /// Provide the bus as the element
@@ -9660,6 +9842,7 @@ pub const SPATIAL_MIXER_INPUT_SOURCE_MODE: Property<
     encode_spatial_mixer_source_mode,
 );
 
+#[cfg(feature = "audio-units")]
 /// How the bus gets quieter with distance
 ///
 /// Provide the bus as the element
@@ -9681,6 +9864,7 @@ pub const SPATIAL_MIXER_INPUT_DISTANCE_PARAMS: Property<
     encode_mixer_distance_params,
 );
 
+#[cfg(feature = "audio-units")]
 /// The curve the bus gets quieter along
 ///
 /// Provide the bus as the element
@@ -9702,6 +9886,7 @@ pub const SPATIAL_MIXER_INPUT_ATTENUATION_CURVE: Property<
     encode_attenuation_curve,
 );
 
+#[cfg(feature = "audio-units")]
 /// The kind of hardware the audio is rendered for
 ///
 /// Only used with the `UseOutputType` algorithm
@@ -9722,6 +9907,7 @@ pub const SPATIAL_MIXER_OUTPUT_TYPE: Property<
     encode_spatial_mixer_output_type,
 );
 
+#[cfg(feature = "audio-units")]
 /// How a point source sounds from inside the listener's head
 ///
 /// Provide the bus as the element
@@ -9743,6 +9929,7 @@ pub const SPATIAL_MIXER_INPUT_POINT_SOURCE_IN_HEAD_MODE: Property<
     encode_point_source_in_head_mode,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether AirPods motion sensors rotate the sound (macOS 12.3+)
 pub const SPATIAL_MIXER_ENABLE_HEAD_TRACKING: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -9755,6 +9942,7 @@ pub const SPATIAL_MIXER_ENABLE_HEAD_TRACKING: Property<bool, Unit, ReadWrite, Li
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether to use the listener's personal spatial audio profile (macOS 13.0+)
 pub const SPATIAL_MIXER_PERSONALIZED_HRTF_MODE: Property<
     PersonalizedHRTFMode,
@@ -9772,6 +9960,7 @@ pub const SPATIAL_MIXER_PERSONALIZED_HRTF_MODE: Property<
     encode_personalized_hrtf_mode,
 );
 
+#[cfg(feature = "audio-units")]
 /// Whether a personal spatial audio profile is in use (macOS 14.0+)
 ///
 /// Only reliable once the unit is initialised
@@ -9791,6 +9980,7 @@ pub const SPATIAL_MIXER_IS_USING_PERSONALIZED_HRTF: Property<
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// The remix metadata from the audio file (macOS 26.0+)
 pub const AUDIO_MIX_SPATIAL_METADATA: Property<Vec<u8>, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -9803,6 +9993,7 @@ pub const AUDIO_MIX_SPATIAL_METADATA: Property<Vec<u8>, Unit, ReadWrite, Listena
         encode_data,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit renders to speakers instead of ambisonics (macOS 26.0+)
 pub const AUDIO_MIX_ENABLE_SPATIALIZATION: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -9815,6 +10006,7 @@ pub const AUDIO_MIX_ENABLE_SPATIALIZATION: Property<bool, Unit, ReadWrite, Liste
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the bus changes pitch as it moves
 ///
 /// Provide the bus as the element
@@ -9832,6 +10024,7 @@ pub const MIXER_3D_INPUT_DOPPLER_SHIFT: Property<bool, Unit, WriteOnly, Listenab
         encode_bool,
     );
 
+#[cfg(feature = "audio-units")]
 /// The distance attenuation of the bus as raw bytes
 ///
 /// Provide the bus as the element
@@ -9857,6 +10050,7 @@ pub const MIXER_3D_INPUT_DISTANCE_ATTENUATION: Property<
     encode_bytes,
 );
 
+#[cfg(feature = "audio-units")]
 /// The reverb preset as raw bytes
 ///
 /// CoreAudio doesn't document the format
@@ -9871,6 +10065,7 @@ pub const MIXER_3D_REVERB_PRESET: Property<Vec<u8>, Unit, ReadWrite, Listenable,
         encode_bytes,
     );
 
+#[cfg(feature = "audio-units")]
 /// The panning mode
 ///
 /// CoreAudio doesn't document the values
@@ -9883,6 +10078,7 @@ pub const MIXER_3D_PANNER_MODE: Property<u32, Unit, ReadWrite, Listenable, NoExt
     encode_u32,
 );
 
+#[cfg(feature = "audio-units")]
 /// The arrangement of the speakers
 ///
 /// Provide the bus as the element
@@ -9908,6 +10104,7 @@ pub const MIXER_3D_OUTPUT_SPEAKER_CONFIGURATION: Property<
 
 // ---- Player and deferred renderer unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// Schedules a buffer to play
 ///
 /// The slice and its buffers must stay alive until it has played
@@ -9928,6 +10125,7 @@ pub const SCHEDULED_PLAYER_SCHEDULE_SLICE: Property<
     encode_scheduled_audio_slice,
 );
 
+#[cfg(feature = "audio-units")]
 /// The time playback starts, which scheduled audio is relative to
 ///
 /// A sample time of `-1` or a host time of `0` starts straight away
@@ -9942,6 +10140,7 @@ pub const SCHEDULED_PLAYER_START_TIME_STAMP: Property<Time, Unit, ReadWrite, Lis
         encode_time,
     );
 
+#[cfg(feature = "audio-units")]
 /// The time since playback started
 ///
 /// The sample time is `-1` before then
@@ -9953,6 +10152,7 @@ pub const SCHEDULED_PLAYER_CURRENT_PLAY_TIME: Property<Time, Unit, ReadOnly, Sil
         encode_time,
     );
 
+#[cfg(feature = "audio-units")]
 /// The open files to play
 ///
 /// Can't be changed during playback, and the files must stay open
@@ -9965,6 +10165,7 @@ pub const FILE_PLAYER_FILE_IDS: Property<Vec<AudioFile>, Unit, WriteOnly, Silent
         encode_vec_audio_file,
     );
 
+#[cfg(feature = "audio-units")]
 /// Schedules part of a file to play
 ///
 /// Write-only
@@ -9979,6 +10180,7 @@ pub const FILE_PLAYER_FILE_REGION: Property<ScheduledFileRegion, Unit, WriteOnly
         encode_scheduled_file_region,
     );
 
+#[cfg(feature = "audio-units")]
 /// The number of frames to read from disk before playing
 ///
 /// Writing blocks until they are read, and `0` uses the default
@@ -9993,6 +10195,7 @@ pub const FILE_PLAYER_PRIME: Property<u32, Unit, WriteOnly, Silent, NoExtra> = P
     encode_u32,
 );
 
+#[cfg(feature = "audio-units")]
 /// The size of each disk buffer in frames
 ///
 /// CoreAudio doesn't implement it yet
@@ -10007,6 +10210,7 @@ pub const FILE_PLAYER_BUFFER_SIZE_FRAMES: Property<u32, Unit, ReadWrite, Silent,
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The number of disk buffers
 ///
 /// CoreAudio doesn't implement it yet
@@ -10021,6 +10225,7 @@ pub const FILE_PLAYER_NUMBER_BUFFERS: Property<u32, Unit, ReadWrite, Silent, NoE
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The number of frames to pull from the input at a time
 ///
 /// Must be at least as large as the downstream unit's
@@ -10035,6 +10240,7 @@ pub const DEFERRED_RENDERER_PULL_SIZE: Property<u32, Unit, ReadWrite, Listenable
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// The number of frames of latency to add
 pub const DEFERRED_RENDERER_EXTRA_LATENCY: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -10047,6 +10253,7 @@ pub const DEFERRED_RENDERER_EXTRA_LATENCY: Property<u32, Unit, ReadWrite, Listen
         encode_u32,
     );
 
+#[cfg(feature = "audio-units")]
 /// How long to wait for late audio, in frames
 ///
 /// Rendering fails if the audio still isn't ready
@@ -10063,6 +10270,7 @@ pub const DEFERRED_RENDERER_WAIT_FRAMES: Property<u32, Unit, ReadWrite, Listenab
 
 // ---- Network unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// The host to receive audio from
 ///
 /// Bonjour names must be resolved first
@@ -10074,6 +10282,7 @@ pub const NET_RECEIVE_HOSTNAME: Property<String, Unit, ReadWrite, Listenable, No
         encode_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// The password to give the sender
 ///
 /// Leave it empty for no password
@@ -10085,6 +10294,7 @@ pub const NET_RECEIVE_PASSWORD: Property<String, Unit, ReadWrite, Listenable, No
         encode_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// The network port to send from
 pub const NET_SEND_PORT_NUMBER: Property<u32, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
     address(kAUNetSendProperty_PortNum, kAudioUnitScope_Global),
@@ -10093,6 +10303,7 @@ pub const NET_SEND_PORT_NUMBER: Property<u32, Unit, ReadWrite, Listenable, NoExt
     encode_u32,
 );
 
+#[cfg(feature = "audio-units")]
 /// The format audio is sent in
 ///
 /// Use `NET_SEND_TRANSMISSION_FORMAT_INDEX` for compressed formats, since
@@ -10113,6 +10324,7 @@ pub const NET_SEND_TRANSMISSION_FORMAT: Property<
     encode_stream_description,
 );
 
+#[cfg(feature = "audio-units")]
 /// The preset format audio is sent in
 pub const NET_SEND_TRANSMISSION_FORMAT_INDEX: Property<
     NetSendFormat,
@@ -10130,6 +10342,7 @@ pub const NET_SEND_TRANSMISSION_FORMAT_INDEX: Property<
     encode_net_send_format,
 );
 
+#[cfg(feature = "audio-units")]
 /// The name the audio is published under on the network
 pub const NET_SEND_SERVICE_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> =
     Property::new(
@@ -10139,6 +10352,7 @@ pub const NET_SEND_SERVICE_NAME: Property<String, Unit, ReadWrite, Listenable, N
         encode_string,
     );
 
+#[cfg(feature = "audio-units")]
 /// Whether the unit is disconnected
 ///
 /// Write `false` to connect and `true` to disconnect
@@ -10150,6 +10364,7 @@ pub const NET_SEND_DISCONNECT: Property<bool, Unit, ReadWrite, Listenable, NoExt
     encode_bool,
 );
 
+#[cfg(feature = "audio-units")]
 /// The password receivers must give
 ///
 /// Leave it empty for no password
@@ -10162,6 +10377,7 @@ pub const NET_SEND_PASSWORD: Property<String, Unit, ReadWrite, Listenable, NoExt
 
 // ---- Deprecated audio unit constants ----
 
+#[cfg(feature = "audio-units")]
 /// The sample rate conversion algorithm as a four-character code
 ///
 /// Deprecated by CoreAudio: use
@@ -10173,6 +10389,7 @@ pub const UNIT_SRC_ALGORITHM: Property<u32, Unit, ReadWrite, Listenable, NoExtra
     encode_u32,
 );
 
+#[cfg(feature = "audio-units")]
 /// The mappings from MIDI controllers to parameters
 ///
 /// Deprecated by CoreAudio: use `UNIT_ALL_PARAMETER_MIDI_MAPPINGS` instead
@@ -10192,6 +10409,7 @@ pub const UNIT_MIDI_CONTROL_MAPPING: Property<
     encode_vec_midi_control_mapping,
 );
 
+#[cfg(feature = "audio-units")]
 /// The preset the audio unit is using
 ///
 /// The audio unit keeps ownership of the name, so it must not be released

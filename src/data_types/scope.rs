@@ -8,6 +8,7 @@ use objc2_core_audio::{
 
 /// Whether audio flows into or out of a device
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Scope {
     /// Global scope for property selectors
     ///
@@ -71,7 +72,7 @@ impl From<Scope> for u32 {
 
 /// Whether the size of the propery is known
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PropertySize {
+pub(crate) enum PropertySize {
     /// The size of a known property
     Known(u32),
     /// The size is unknown

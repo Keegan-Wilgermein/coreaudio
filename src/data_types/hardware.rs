@@ -1,10 +1,17 @@
 //! Types for less common HAL properties: translations, transfer functions,
 //! stream usage and property addresses
 
-use crate::{Scope, io_proc::IOProc};
+use crate::{
+    Scope,
+    io_proc::IOProc,
+    raw::{FromRaw, IntoRaw},
+};
 use objc2_core_audio::{AudioLevelControlTransferFunction, AudioObjectPropertyAddress};
 use objc2_core_audio_types::AudioValueRange;
 use std::ops::RangeInclusive;
+
+/// The number CoreAudio knows an object by, which `AudioObject::from` takes
+pub type AudioObjectID = u32;
 
 // ---- Structs ------------
 
@@ -90,8 +97,8 @@ impl PropertyAddress {
     }
 }
 
-impl From<AudioObjectPropertyAddress> for PropertyAddress {
-    fn from(value: AudioObjectPropertyAddress) -> Self {
+impl FromRaw<AudioObjectPropertyAddress> for PropertyAddress {
+    fn from_raw(value: AudioObjectPropertyAddress) -> Self {
         Self {
             selector: value.mSelector,
             scope: value.mScope,
@@ -100,12 +107,12 @@ impl From<AudioObjectPropertyAddress> for PropertyAddress {
     }
 }
 
-impl From<PropertyAddress> for AudioObjectPropertyAddress {
-    fn from(value: PropertyAddress) -> Self {
-        Self {
-            mSelector: value.selector,
-            mScope: value.scope,
-            mElement: value.element,
+impl IntoRaw<AudioObjectPropertyAddress> for PropertyAddress {
+    fn into_raw(self) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress {
+            mSelector: self.selector,
+            mScope: self.scope,
+            mElement: self.element,
         }
     }
 }
@@ -173,8 +180,8 @@ impl BufferByteSizeRange {
     }
 }
 
-impl From<AudioValueRange> for BufferByteSizeRange {
-    fn from(value: AudioValueRange) -> Self {
+impl FromRaw<AudioValueRange> for BufferByteSizeRange {
+    fn from_raw(value: AudioValueRange) -> Self {
         Self {
             min: value.mMinimum as u32,
             max: value.mMaximum as u32,
@@ -182,11 +189,11 @@ impl From<AudioValueRange> for BufferByteSizeRange {
     }
 }
 
-impl From<BufferByteSizeRange> for AudioValueRange {
-    fn from(value: BufferByteSizeRange) -> Self {
-        Self {
-            mMinimum: value.min as f64,
-            mMaximum: value.max as f64,
+impl IntoRaw<AudioValueRange> for BufferByteSizeRange {
+    fn into_raw(self) -> AudioValueRange {
+        AudioValueRange {
+            mMinimum: self.min as f64,
+            mMaximum: self.max as f64,
         }
     }
 }

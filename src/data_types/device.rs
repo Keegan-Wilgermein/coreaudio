@@ -27,6 +27,7 @@ use objc2_core_audio::{
 /// CoreAudio represents hog mode as a PID: `-1` means the device is free,
 /// any other value is the PID of the owning process
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HogMode {
     /// No process holds exclusive access
     Released,
@@ -54,6 +55,7 @@ impl From<HogMode> for i32 {
 
 /// A hint to the HAL about the system's current power state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PowerHint {
     /// Normal operation; no power-saving constraint
     None,
@@ -86,6 +88,7 @@ impl From<PowerHint> for u32 {
 
 /// The physical connection type between a device and the host system
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransportType {
     /// Integrated hardware (e.g. the MacBook speaker or internal mic)
     BuiltIn,
@@ -156,6 +159,7 @@ impl From<u32> for TransportType {
 /// Reported by `TERMINAL_TYPE` and maps to the `kAudioStreamTerminalType*`
 /// constants in CoreAudio
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TerminalType {
     /// Analog line-level input or output
     Line,
@@ -261,6 +265,7 @@ impl From<TerminalType> for u32 {
 ///
 /// Reported by `DEVICE_CLOCK_ALGORITHM`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClockAlgorithm {
     /// The time stamps are used as-is, with no filtering
     Raw,

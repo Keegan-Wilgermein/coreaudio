@@ -17,6 +17,7 @@ pub mod object;
 #[cfg(feature = "process-tap")]
 pub mod tap;
 pub mod translate;
+#[cfg(feature = "audio-units")]
 pub mod unit;
 
 use coreaudio::{AudioObject, Device, STREAM_VIRTUAL_FORMAT, Scope};

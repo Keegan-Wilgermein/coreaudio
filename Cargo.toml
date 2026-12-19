@@ -1,6 +1,6 @@
 [package]
 name = "coreaudio"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "A simple, type-safe, complete, and zero overhead wrapper around the CoreAudio HAL"
 license = "MIT"
@@ -12,6 +12,17 @@ categories = ["multimedia::audio", "os::macos-apis"]
 [features]
 # Process taps (macOS 14.2+), so gate behind a feature
 process-tap = ["dep:objc2", "dep:objc2-foundation"]
+# Audio Units, whose API isn't covered by semver yet
+audio-units = [
+    "dep:block2",
+    "objc2-audio-toolbox/AUComponent",
+    "objc2-audio-toolbox/AudioComponent",
+    "objc2-audio-toolbox/AudioFile",
+    "objc2-audio-toolbox/AudioOutputUnit",
+    "objc2-audio-toolbox/AudioUnitProperties",
+    "objc2-audio-toolbox/block2",
+    "objc2-audio-toolbox/objc2-core-foundation",
+]
 
 [dependencies]
 objc2-core-audio = "0.3.2"
@@ -19,21 +30,14 @@ objc2-core-audio-types = "0.3.2"
 core-foundation = "0.10.1"
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSString", "NSUUID", "NSValue"] }
-block2 = "0.6.1"
+block2 = { version = "0.6.1", optional = true }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
     "std",
-    "AUComponent",
-    "AudioComponent",
-    "AudioFile",
     "AudioFormat",
-    "AudioOutputUnit",
-    "AudioUnitProperties",
-    "block2",
     "objc2-core-audio",
     "objc2-core-audio-types",
-    "objc2-core-foundation",
 ] }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-apple-darwin"]
-features = ["process-tap"]
+features = ["audio-units", "process-tap"]

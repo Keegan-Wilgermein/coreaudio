@@ -34,7 +34,7 @@ unsafe extern "C" {
 ///
 /// Read it from
 /// [`DEVICE_IO_THREAD_OS_WORKGROUP`](crate::DEVICE_IO_THREAD_OS_WORKGROUP) or
-/// [`OUTPUT_UNIT_OS_WORKGROUP`](crate::OUTPUT_UNIT_OS_WORKGROUP)
+/// `OUTPUT_UNIT_OS_WORKGROUP`
 #[derive(Debug, PartialEq, Eq)]
 pub struct OSWorkgroup(NonNull<c_void>);
 

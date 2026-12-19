@@ -1,6 +1,7 @@
 //! Audio Unit types that are plain data
 
 use super::{DuckingLevel, InstrumentKind, OtherPluginFormat, ParameterUnit, Time, UnitScope};
+use crate::raw::{FromRaw, IntoRaw};
 use objc2_audio_toolbox::{
     AU3DMixerRenderingFlags, AUChannelInfo, AUDependentParameter, AUParameterMIDIMapping,
     AUParameterMIDIMappingFlags, AUVoiceIOOtherAudioDuckingConfiguration,
@@ -75,8 +76,8 @@ impl ComponentDescription {
     }
 }
 
-impl From<AudioComponentDescription> for ComponentDescription {
-    fn from(value: AudioComponentDescription) -> Self {
+impl FromRaw<AudioComponentDescription> for ComponentDescription {
+    fn from_raw(value: AudioComponentDescription) -> Self {
         Self {
             kind: value.componentType,
             sub_kind: value.componentSubType,
@@ -87,14 +88,14 @@ impl From<AudioComponentDescription> for ComponentDescription {
     }
 }
 
-impl From<ComponentDescription> for AudioComponentDescription {
-    fn from(value: ComponentDescription) -> Self {
-        Self {
-            componentType: value.kind,
-            componentSubType: value.sub_kind,
-            componentManufacturer: value.manufacturer,
-            componentFlags: value.flags,
-            componentFlagsMask: value.flags_mask,
+impl IntoRaw<AudioComponentDescription> for ComponentDescription {
+    fn into_raw(self) -> AudioComponentDescription {
+        AudioComponentDescription {
+            componentType: self.kind,
+            componentSubType: self.sub_kind,
+            componentManufacturer: self.manufacturer,
+            componentFlags: self.flags,
+            componentFlagsMask: self.flags_mask,
         }
     }
 }
@@ -113,8 +114,8 @@ pub struct ChannelSupport {
     pub outputs: i16,
 }
 
-impl From<AUChannelInfo> for ChannelSupport {
-    fn from(value: AUChannelInfo) -> Self {
+impl FromRaw<AUChannelInfo> for ChannelSupport {
+    fn from_raw(value: AUChannelInfo) -> Self {
         Self {
             inputs: value.inChannels,
             outputs: value.outChannels,
@@ -122,11 +123,11 @@ impl From<AUChannelInfo> for ChannelSupport {
     }
 }
 
-impl From<ChannelSupport> for AUChannelInfo {
-    fn from(value: ChannelSupport) -> Self {
-        Self {
-            inChannels: value.inputs,
-            outChannels: value.outputs,
+impl IntoRaw<AUChannelInfo> for ChannelSupport {
+    fn into_raw(self) -> AUChannelInfo {
+        AUChannelInfo {
+            inChannels: self.inputs,
+            outChannels: self.outputs,
         }
     }
 }
@@ -145,6 +146,7 @@ pub struct UnitPreset {
 
 /// Everything there is to know about a parameter of an audio unit
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct UnitParameterInfo {
     /// The name to display
     pub name: String,
@@ -242,6 +244,7 @@ impl UnitParameterFlags {
 ///
 /// Read it with `translate`, which fills in [`name`](Self::name)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct UnitParameterName {
     /// The ID of the parameter or group
     pub id: u32,
@@ -274,6 +277,7 @@ impl UnitParameterName {
 ///
 /// Read it with `translate`, which fills in [`text`](Self::text)
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct UnitParameterString {
     /// The ID of the parameter
     pub id: u32,
@@ -298,6 +302,7 @@ impl UnitParameterString {
 ///
 /// Read it with `translate`, which fills in [`value`](Self::value)
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct UnitParameterValue {
     /// The ID of the parameter
     pub id: u32,
@@ -327,8 +332,8 @@ pub struct DependentParameter {
     pub id: u32,
 }
 
-impl From<AUDependentParameter> for DependentParameter {
-    fn from(value: AUDependentParameter) -> Self {
+impl FromRaw<AUDependentParameter> for DependentParameter {
+    fn from_raw(value: AUDependentParameter) -> Self {
         Self {
             scope: value.mScope.into(),
             id: value.mParameterID,
@@ -336,11 +341,11 @@ impl From<AUDependentParameter> for DependentParameter {
     }
 }
 
-impl From<DependentParameter> for AUDependentParameter {
-    fn from(value: DependentParameter) -> Self {
-        Self {
-            mScope: value.scope.into(),
-            mParameterID: value.id,
+impl IntoRaw<AUDependentParameter> for DependentParameter {
+    fn into_raw(self) -> AUDependentParameter {
+        AUDependentParameter {
+            mScope: self.scope.into(),
+            mParameterID: self.id,
         }
     }
 }
@@ -365,8 +370,8 @@ pub struct UnitParameterHistory {
     pub duration: f32,
 }
 
-impl From<AudioUnitParameterHistoryInfo> for UnitParameterHistory {
-    fn from(value: AudioUnitParameterHistoryInfo) -> Self {
+impl FromRaw<AudioUnitParameterHistoryInfo> for UnitParameterHistory {
+    fn from_raw(value: AudioUnitParameterHistoryInfo) -> Self {
         Self {
             updates_per_second: value.updatesPerSecond,
             duration: value.historyDurationInSeconds,
@@ -374,11 +379,11 @@ impl From<AudioUnitParameterHistoryInfo> for UnitParameterHistory {
     }
 }
 
-impl From<UnitParameterHistory> for AudioUnitParameterHistoryInfo {
-    fn from(value: UnitParameterHistory) -> Self {
-        Self {
-            updatesPerSecond: value.updates_per_second,
-            historyDurationInSeconds: value.duration,
+impl IntoRaw<AudioUnitParameterHistoryInfo> for UnitParameterHistory {
+    fn into_raw(self) -> AudioUnitParameterHistoryInfo {
+        AudioUnitParameterHistoryInfo {
+            updatesPerSecond: self.updates_per_second,
+            historyDurationInSeconds: self.duration,
         }
     }
 }
@@ -405,8 +410,8 @@ impl FrequencyResponseBin {
     }
 }
 
-impl From<AudioUnitFrequencyResponseBin> for FrequencyResponseBin {
-    fn from(value: AudioUnitFrequencyResponseBin) -> Self {
+impl FromRaw<AudioUnitFrequencyResponseBin> for FrequencyResponseBin {
+    fn from_raw(value: AudioUnitFrequencyResponseBin) -> Self {
         Self {
             frequency: value.mFrequency,
             magnitude: value.mMagnitude,
@@ -414,17 +419,18 @@ impl From<AudioUnitFrequencyResponseBin> for FrequencyResponseBin {
     }
 }
 
-impl From<FrequencyResponseBin> for AudioUnitFrequencyResponseBin {
-    fn from(value: FrequencyResponseBin) -> Self {
-        Self {
-            mFrequency: value.frequency,
-            mMagnitude: value.magnitude,
+impl IntoRaw<AudioUnitFrequencyResponseBin> for FrequencyResponseBin {
+    fn into_raw(self) -> AudioUnitFrequencyResponseBin {
+        AudioUnitFrequencyResponseBin {
+            mFrequency: self.frequency,
+            mMagnitude: self.magnitude,
         }
     }
 }
 
 /// The bundle and class names of an audio unit's Cocoa views
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct CocoaViewInfo {
     /// The bundle to load the views from
     pub bundle: PathBuf,
@@ -482,8 +488,8 @@ pub struct ParameterMIDIMappingFlags {
     pub bipolar_on: bool,
 }
 
-impl From<AUParameterMIDIMapping> for ParameterMIDIMapping {
-    fn from(value: AUParameterMIDIMapping) -> Self {
+impl FromRaw<AUParameterMIDIMapping> for ParameterMIDIMapping {
+    fn from_raw(value: AUParameterMIDIMapping) -> Self {
         let has = |flag| value.mFlags.contains(flag);
         Self {
             scope: value.mScope.into(),
@@ -505,34 +511,34 @@ impl From<AUParameterMIDIMapping> for ParameterMIDIMapping {
     }
 }
 
-impl From<ParameterMIDIMapping> for AUParameterMIDIMapping {
-    fn from(value: ParameterMIDIMapping) -> Self {
+impl IntoRaw<AUParameterMIDIMapping> for ParameterMIDIMapping {
+    fn into_raw(self) -> AUParameterMIDIMapping {
         let mut flags = AUParameterMIDIMappingFlags::empty();
         flags.set(
             AUParameterMIDIMappingFlags::AnyChannelFlag,
-            value.flags.any_channel,
+            self.flags.any_channel,
         );
         flags.set(
             AUParameterMIDIMappingFlags::AnyNoteFlag,
-            value.flags.any_note,
+            self.flags.any_note,
         );
-        flags.set(AUParameterMIDIMappingFlags::SubRange, value.flags.sub_range);
-        flags.set(AUParameterMIDIMappingFlags::Toggle, value.flags.toggle);
-        flags.set(AUParameterMIDIMappingFlags::Bipolar, value.flags.bipolar);
+        flags.set(AUParameterMIDIMappingFlags::SubRange, self.flags.sub_range);
+        flags.set(AUParameterMIDIMappingFlags::Toggle, self.flags.toggle);
+        flags.set(AUParameterMIDIMappingFlags::Bipolar, self.flags.bipolar);
         flags.set(
             AUParameterMIDIMappingFlags::Bipolar_On,
-            value.flags.bipolar_on,
+            self.flags.bipolar_on,
         );
 
-        Self {
-            mScope: value.scope.into(),
-            mElement: value.element,
-            mParameterID: value.id,
+        AUParameterMIDIMapping {
+            mScope: self.scope.into(),
+            mElement: self.element,
+            mParameterID: self.id,
             mFlags: flags,
-            mSubRangeMin: value.min,
-            mSubRangeMax: value.max,
-            mStatus: value.status,
-            mData1: value.data,
+            mSubRangeMin: self.min,
+            mSubRangeMax: self.max,
+            mStatus: self.status,
+            mData1: self.data,
             reserved1: 0,
             reserved2: 0,
             reserved3: 0,
@@ -555,8 +561,8 @@ pub struct MIDIControlMapping {
     pub id: u32,
 }
 
-impl From<AudioUnitMIDIControlMapping> for MIDIControlMapping {
-    fn from(value: AudioUnitMIDIControlMapping) -> Self {
+impl FromRaw<AudioUnitMIDIControlMapping> for MIDIControlMapping {
+    fn from_raw(value: AudioUnitMIDIControlMapping) -> Self {
         Self {
             nrpn: value.midiNRPN,
             control: value.midiControl,
@@ -567,14 +573,14 @@ impl From<AudioUnitMIDIControlMapping> for MIDIControlMapping {
     }
 }
 
-impl From<MIDIControlMapping> for AudioUnitMIDIControlMapping {
-    fn from(value: MIDIControlMapping) -> Self {
-        Self {
-            midiNRPN: value.nrpn,
-            midiControl: value.control,
-            scope: u32::from(value.scope) as u8,
-            element: value.element,
-            parameter: value.id,
+impl IntoRaw<AudioUnitMIDIControlMapping> for MIDIControlMapping {
+    fn into_raw(self) -> AudioUnitMIDIControlMapping {
+        AudioUnitMIDIControlMapping {
+            midiNRPN: self.nrpn,
+            midiControl: self.control,
+            scope: u32::from(self.scope) as u8,
+            element: self.element,
+            parameter: self.id,
         }
     }
 }
@@ -592,8 +598,8 @@ pub struct OtherPluginDescription {
     pub manufacturer: u32,
 }
 
-impl From<AudioUnitOtherPluginDesc> for OtherPluginDescription {
-    fn from(value: AudioUnitOtherPluginDesc) -> Self {
+impl FromRaw<AudioUnitOtherPluginDesc> for OtherPluginDescription {
+    fn from_raw(value: AudioUnitOtherPluginDesc) -> Self {
         Self {
             format: value.format.into(),
             kind: value.plugin.mType,
@@ -603,14 +609,14 @@ impl From<AudioUnitOtherPluginDesc> for OtherPluginDescription {
     }
 }
 
-impl From<OtherPluginDescription> for AudioUnitOtherPluginDesc {
-    fn from(value: OtherPluginDescription) -> Self {
-        Self {
-            format: value.format.into(),
+impl IntoRaw<AudioUnitOtherPluginDesc> for OtherPluginDescription {
+    fn into_raw(self) -> AudioUnitOtherPluginDesc {
+        AudioUnitOtherPluginDesc {
+            format: self.format.into(),
             plugin: AudioClassDescription {
-                mType: value.kind,
-                mSubType: value.sub_kind,
-                mManufacturer: value.manufacturer,
+                mType: self.kind,
+                mSubType: self.sub_kind,
+                mManufacturer: self.manufacturer,
             },
         }
     }
@@ -647,10 +653,10 @@ impl ParameterValueTranslation {
     }
 }
 
-impl From<AudioUnitParameterValueTranslation> for ParameterValueTranslation {
-    fn from(value: AudioUnitParameterValueTranslation) -> Self {
+impl FromRaw<AudioUnitParameterValueTranslation> for ParameterValueTranslation {
+    fn from_raw(value: AudioUnitParameterValueTranslation) -> Self {
         Self {
-            other: value.otherDesc.into(),
+            other: OtherPluginDescription::from_raw(value.otherDesc),
             other_id: value.otherParamID,
             other_value: value.otherValue,
             id: value.auParamID,
@@ -659,14 +665,14 @@ impl From<AudioUnitParameterValueTranslation> for ParameterValueTranslation {
     }
 }
 
-impl From<ParameterValueTranslation> for AudioUnitParameterValueTranslation {
-    fn from(value: ParameterValueTranslation) -> Self {
-        Self {
-            otherDesc: value.other.into(),
-            otherParamID: value.other_id,
-            otherValue: value.other_value,
-            auParamID: value.id,
-            auValue: value.value,
+impl IntoRaw<AudioUnitParameterValueTranslation> for ParameterValueTranslation {
+    fn into_raw(self) -> AudioUnitParameterValueTranslation {
+        AudioUnitParameterValueTranslation {
+            otherDesc: self.other.into_raw(),
+            otherParamID: self.other_id,
+            otherValue: self.other_value,
+            auParamID: self.id,
+            auValue: self.value,
         }
     }
 }
@@ -693,10 +699,10 @@ pub struct UnitStartTime {
     pub dont_consult_hal: bool,
 }
 
-impl From<AudioOutputUnitStartAtTimeParams> for UnitStartTime {
-    fn from(value: AudioOutputUnitStartAtTimeParams) -> Self {
+impl FromRaw<AudioOutputUnitStartAtTimeParams> for UnitStartTime {
+    fn from_raw(value: AudioOutputUnitStartAtTimeParams) -> Self {
         Self {
-            time: value.mTimestamp.into(),
+            time: Time::from_raw(value.mTimestamp),
             is_input: value.mFlags & kAudioDeviceStartTimeIsInputFlag != 0,
             dont_consult_device: value.mFlags & kAudioDeviceStartTimeDontConsultDeviceFlag != 0,
             dont_consult_hal: value.mFlags & kAudioDeviceStartTimeDontConsultHALFlag != 0,
@@ -704,18 +710,18 @@ impl From<AudioOutputUnitStartAtTimeParams> for UnitStartTime {
     }
 }
 
-impl From<UnitStartTime> for AudioOutputUnitStartAtTimeParams {
-    fn from(value: UnitStartTime) -> Self {
+impl IntoRaw<AudioOutputUnitStartAtTimeParams> for UnitStartTime {
+    fn into_raw(self) -> AudioOutputUnitStartAtTimeParams {
         let flag = |on, flag| if on { flag } else { 0 };
-        Self {
-            mTimestamp: value.time.into(),
-            mFlags: flag(value.is_input, kAudioDeviceStartTimeIsInputFlag)
+        AudioOutputUnitStartAtTimeParams {
+            mTimestamp: self.time.into_raw(),
+            mFlags: flag(self.is_input, kAudioDeviceStartTimeIsInputFlag)
                 | flag(
-                    value.dont_consult_device,
+                    self.dont_consult_device,
                     kAudioDeviceStartTimeDontConsultDeviceFlag,
                 )
                 | flag(
-                    value.dont_consult_hal,
+                    self.dont_consult_hal,
                     kAudioDeviceStartTimeDontConsultHALFlag,
                 ),
         }
@@ -731,8 +737,8 @@ pub struct DuckingConfiguration {
     pub level: DuckingLevel,
 }
 
-impl From<AUVoiceIOOtherAudioDuckingConfiguration> for DuckingConfiguration {
-    fn from(value: AUVoiceIOOtherAudioDuckingConfiguration) -> Self {
+impl FromRaw<AUVoiceIOOtherAudioDuckingConfiguration> for DuckingConfiguration {
+    fn from_raw(value: AUVoiceIOOtherAudioDuckingConfiguration) -> Self {
         Self {
             advanced: value.mEnableAdvancedDucking != 0,
             level: value.mDuckingLevel.0.into(),
@@ -740,11 +746,11 @@ impl From<AUVoiceIOOtherAudioDuckingConfiguration> for DuckingConfiguration {
     }
 }
 
-impl From<DuckingConfiguration> for AUVoiceIOOtherAudioDuckingConfiguration {
-    fn from(value: DuckingConfiguration) -> Self {
-        Self {
-            mEnableAdvancedDucking: value.advanced.into(),
-            mDuckingLevel: AUVoiceIOOtherAudioDuckingLevel(value.level.into()),
+impl IntoRaw<AUVoiceIOOtherAudioDuckingConfiguration> for DuckingConfiguration {
+    fn into_raw(self) -> AUVoiceIOOtherAudioDuckingConfiguration {
+        AUVoiceIOOtherAudioDuckingConfiguration {
+            mEnableAdvancedDucking: self.advanced.into(),
+            mDuckingLevel: AUVoiceIOOtherAudioDuckingLevel(self.level.into()),
         }
     }
 }
@@ -769,8 +775,8 @@ pub struct MeterClipping {
     pub saw_nan: bool,
 }
 
-impl From<AudioUnitMeterClipping> for MeterClipping {
-    fn from(value: AudioUnitMeterClipping) -> Self {
+impl FromRaw<AudioUnitMeterClipping> for MeterClipping {
+    fn from_raw(value: AudioUnitMeterClipping) -> Self {
         Self {
             peak: value.peakValueSinceLastCall,
             saw_infinity: value.sawInfinity != 0,
@@ -779,12 +785,12 @@ impl From<AudioUnitMeterClipping> for MeterClipping {
     }
 }
 
-impl From<MeterClipping> for AudioUnitMeterClipping {
-    fn from(value: MeterClipping) -> Self {
-        Self {
-            peakValueSinceLastCall: value.peak,
-            sawInfinity: value.saw_infinity.into(),
-            sawNotANumber: value.saw_nan.into(),
+impl IntoRaw<AudioUnitMeterClipping> for MeterClipping {
+    fn into_raw(self) -> AudioUnitMeterClipping {
+        AudioUnitMeterClipping {
+            peakValueSinceLastCall: self.peak,
+            sawInfinity: self.saw_infinity.into(),
+            sawNotANumber: self.saw_nan.into(),
         }
     }
 }
@@ -882,8 +888,8 @@ pub struct MixerDistanceParams {
     pub max_attenuation: f32,
 }
 
-impl From<RawMixerDistanceParams> for MixerDistanceParams {
-    fn from(value: RawMixerDistanceParams) -> Self {
+impl FromRaw<RawMixerDistanceParams> for MixerDistanceParams {
+    fn from_raw(value: RawMixerDistanceParams) -> Self {
         Self {
             reference_distance: value.mReferenceDistance,
             max_distance: value.mMaxDistance,
@@ -892,12 +898,12 @@ impl From<RawMixerDistanceParams> for MixerDistanceParams {
     }
 }
 
-impl From<MixerDistanceParams> for RawMixerDistanceParams {
-    fn from(value: MixerDistanceParams) -> Self {
-        Self {
-            mReferenceDistance: value.reference_distance,
-            mMaxDistance: value.max_distance,
-            mMaxAttenuation: value.max_attenuation,
+impl IntoRaw<RawMixerDistanceParams> for MixerDistanceParams {
+    fn into_raw(self) -> RawMixerDistanceParams {
+        RawMixerDistanceParams {
+            mReferenceDistance: self.reference_distance,
+            mMaxDistance: self.max_distance,
+            mMaxAttenuation: self.max_attenuation,
         }
     }
 }

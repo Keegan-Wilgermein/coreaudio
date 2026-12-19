@@ -19,6 +19,7 @@ use crate::{
     errors::{CoreAudioError, ErrorKind, OSStatusCheck},
     object::{AudioObject, Process, Tap},
     property::{Qualifier, TAP_UID},
+    raw::{FromRaw, IntoRaw},
     read::read_struct,
 };
 use objc2::{AllocAnyThread, rc::Retained, runtime::NSObjectProtocol, sel};
@@ -33,6 +34,7 @@ use objc2_foundation::{NSArray, NSNumber, NSString, NSUUID};
 
 /// What happens to a tapped process's own output
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub enum TapMute {
     /// It keeps playing as normal; the tap gets a copy
     #[default]
@@ -43,9 +45,9 @@ pub enum TapMute {
     MutedWhenTapped,
 }
 
-impl From<TapMute> for CATapMuteBehavior {
-    fn from(value: TapMute) -> Self {
-        match value {
+impl IntoRaw<CATapMuteBehavior> for TapMute {
+    fn into_raw(self) -> CATapMuteBehavior {
+        match self {
             TapMute::Unmuted => CATapMuteBehavior::Unmuted,
             TapMute::Muted => CATapMuteBehavior::Muted,
             TapMute::MutedWhenTapped => CATapMuteBehavior::MutedWhenTapped,
@@ -53,8 +55,8 @@ impl From<TapMute> for CATapMuteBehavior {
     }
 }
 
-impl From<CATapMuteBehavior> for TapMute {
-    fn from(value: CATapMuteBehavior) -> Self {
+impl FromRaw<CATapMuteBehavior> for TapMute {
+    fn from_raw(value: CATapMuteBehavior) -> Self {
         match value {
             CATapMuteBehavior::Muted => TapMute::Muted,
             CATapMuteBehavior::MutedWhenTapped => TapMute::MutedWhenTapped,
@@ -161,7 +163,7 @@ impl TapDescription {
                 restores_processes: raw.respondsToSelector(sel!(isProcessRestoreEnabled))
                     && raw.isProcessRestoreEnabled(),
                 exclusive: raw.isExclusive(),
-                mute: raw.isMuted().into(),
+                mute: TapMute::from_raw(raw.isMuted()),
                 private: raw.isPrivate(),
                 mixdown: raw.isMixdown(),
                 mono: raw.isMono(),
@@ -190,7 +192,7 @@ impl TapDescription {
                 raw.setProcessRestoreEnabled(self.restores_processes);
             }
             raw.setExclusive(self.exclusive);
-            raw.setMuteBehavior(self.mute.into());
+            raw.setMuteBehavior(self.mute.into_raw());
             raw.setPrivate(self.private);
             raw.setMixdown(self.mixdown);
             raw.setMono(self.mono);
@@ -229,6 +231,15 @@ pub(crate) fn encode_tap_description(value: TapDescription) -> Qualifier {
 }
 
 /// A process tap, destroyed when dropped
+///
+/// Read it through an
+/// [`AppTapAggregateDevice`](crate::AppTapAggregateDevice), which turns it into
+/// an ordinary input device
+///
+/// Tapping needs the user's System Audio Recording permission (Privacy &
+/// Security)
+/// Without it a tap is still created, but delivers silence, and a muting tap
+/// still mutes
 pub struct ProcessTap {
     tap: AudioObject<Tap>,
     uid: String,
@@ -294,7 +305,7 @@ impl ProcessTap {
         unsafe {
             description.setName(&NSString::from_str(name));
             description.setPrivate(true);
-            description.setMuteBehavior(mute.into());
+            description.setMuteBehavior(mute.into_raw());
         }
         Self::create_raw(description)
     }

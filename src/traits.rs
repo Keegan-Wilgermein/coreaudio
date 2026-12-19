@@ -18,7 +18,6 @@ use crate::{
     encode::property_list_object,
     object::{
         AudioBox, Clock, Control, Device, Global, Plugin, Process, Stream, SubTap, System, Tap,
-        Unit,
     },
     property::{
         Listenable, NeedBoth, NeedElement, NeedQualifier, NoExtra, Property, Qualifier, ReadOnly,
@@ -38,7 +37,8 @@ impl Object for Stream {}
 impl Object for Plugin {}
 impl Object for AudioBox {}
 impl Object for Clock {}
-impl Object for Unit {}
+#[cfg(feature = "audio-units")]
+impl Object for crate::object::Unit {}
 impl Object for Tap {}
 impl Object for Process {}
 impl Object for Control {}
@@ -59,7 +59,7 @@ impl Object for SubTap {}
 /// - `Control` and `Global` properties work with `AudioObject<Control>`
 ///
 /// `Unit` has none: an audio unit isn't an `AudioObject`, so its properties are
-/// used with an [`AudioUnit`](crate::AudioUnit)
+/// used with an `AudioUnit`
 #[diagnostic::on_unimplemented(
     message = "`{Self}` properties are incompatible with `AudioObject<{T}>`",
     label = "Use this with `AudioObject<{Self}>` instead",

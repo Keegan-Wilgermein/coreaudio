@@ -1,7 +1,10 @@
 //! Custom properties: the ones a HAL plug-in adds to its objects, described
 //! by `OBJECT_CUSTOM_PROPERTY_INFO_LIST`, and the values they hold
 
-use crate::errors::OSStatusStringify;
+use crate::{
+    errors::OSStatusStringify,
+    raw::{FromRaw, IntoRaw},
+};
 use objc2_core_audio::{
     AudioServerPlugInCustomPropertyInfo, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
     kAudioServerPlugInCustomPropertyDataTypeCFString, kAudioServerPlugInCustomPropertyDataTypeNone,
@@ -13,6 +16,7 @@ use std::{
 
 /// The kind of data a custom property, or its qualifier, carries
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CustomPropertyDataType {
     /// No data (only valid for a qualifier)
     None,
@@ -60,6 +64,20 @@ pub struct CustomPropertyInfo {
 }
 
 impl CustomPropertyInfo {
+    /// Describes a property a driver is known to have, when the driver doesn't
+    /// list it in `OBJECT_CUSTOM_PROPERTY_INFO_LIST`
+    pub fn new(
+        selector: u32,
+        property_data_type: CustomPropertyDataType,
+        qualifier_data_type: CustomPropertyDataType,
+    ) -> Self {
+        Self {
+            selector,
+            property_data_type,
+            qualifier_data_type,
+        }
+    }
+
     /// The property's selector, a four-character code
     pub fn selector(&self) -> u32 {
         self.selector
@@ -81,8 +99,8 @@ impl CustomPropertyInfo {
     }
 }
 
-impl From<AudioServerPlugInCustomPropertyInfo> for CustomPropertyInfo {
-    fn from(value: AudioServerPlugInCustomPropertyInfo) -> Self {
+impl FromRaw<AudioServerPlugInCustomPropertyInfo> for CustomPropertyInfo {
+    fn from_raw(value: AudioServerPlugInCustomPropertyInfo) -> Self {
         Self {
             selector: value.mSelector,
             property_data_type: value.mPropertyDataType.into(),
@@ -91,12 +109,12 @@ impl From<AudioServerPlugInCustomPropertyInfo> for CustomPropertyInfo {
     }
 }
 
-impl From<CustomPropertyInfo> for AudioServerPlugInCustomPropertyInfo {
-    fn from(value: CustomPropertyInfo) -> Self {
-        Self {
-            mSelector: value.selector,
-            mPropertyDataType: value.property_data_type.into(),
-            mQualifierDataType: value.qualifier_data_type.into(),
+impl IntoRaw<AudioServerPlugInCustomPropertyInfo> for CustomPropertyInfo {
+    fn into_raw(self) -> AudioServerPlugInCustomPropertyInfo {
+        AudioServerPlugInCustomPropertyInfo {
+            mSelector: self.selector,
+            mPropertyDataType: self.property_data_type.into(),
+            mQualifierDataType: self.qualifier_data_type.into(),
         }
     }
 }
@@ -106,6 +124,7 @@ impl From<CustomPropertyInfo> for AudioServerPlugInCustomPropertyInfo {
 /// Which variant a property takes follows its declared
 /// [`CustomPropertyDataType`]
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum CustomValue {
     /// For [`CustomPropertyDataType::CFString`]
     String(String),
@@ -123,6 +142,7 @@ pub enum CustomValue {
 
 /// A property list value: what a `CFPropertyList` holds
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum PropertyList {
     /// A `CFString`
     String(String),

@@ -9,13 +9,10 @@
 
 use super::CHANGE_TIMEOUT;
 use coreaudio::{
-    AudioObject, CustomPropertyInfo, CustomValue, DEVICE_BUFFER_FRAME_SIZE,
+    AudioObject, CustomPropertyDataType, CustomPropertyInfo, CustomValue, DEVICE_BUFFER_FRAME_SIZE,
     DEVICE_BUFFER_FRAME_SIZE_RANGE, Device, ErrorKind, Scope,
 };
-use objc2_core_audio::{
-    AudioServerPlugInCustomPropertyInfo, kAudioDevicePropertyBufferFrameSize,
-    kAudioServerPlugInCustomPropertyDataTypeCFString, kAudioServerPlugInCustomPropertyDataTypeNone,
-};
+use objc2_core_audio::kAudioDevicePropertyBufferFrameSize;
 use std::sync::mpsc;
 
 /// Raw data, which the crate decodes as `CustomValue::Raw`
@@ -23,7 +20,7 @@ const RAW: u32 = u32::from_be_bytes(*b"raww");
 
 /// Runs every custom property test
 pub fn run(device: AudioObject<Device>) {
-    let info = buffer_size_info(kAudioServerPlugInCustomPropertyDataTypeNone);
+    let info = buffer_size_info(CustomPropertyDataType::None);
     let original = device.get_property(DEVICE_BUFFER_FRAME_SIZE).unwrap();
     let other = *device
         .get_property(DEVICE_BUFFER_FRAME_SIZE_RANGE)
@@ -46,13 +43,12 @@ pub fn run(device: AudioObject<Device>) {
 
 /// An info for the buffer frame size as raw data, with `qualifier` as its
 /// qualifier type
-fn buffer_size_info(qualifier: u32) -> CustomPropertyInfo {
-    AudioServerPlugInCustomPropertyInfo {
-        mSelector: kAudioDevicePropertyBufferFrameSize,
-        mPropertyDataType: RAW,
-        mQualifierDataType: qualifier,
-    }
-    .into()
+fn buffer_size_info(qualifier: CustomPropertyDataType) -> CustomPropertyInfo {
+    CustomPropertyInfo::new(
+        kAudioDevicePropertyBufferFrameSize,
+        CustomPropertyDataType::Unknown(RAW),
+        qualifier,
+    )
 }
 
 /// Raw data comes back as the bytes CoreAudio returned
@@ -137,7 +133,7 @@ fn type_checks(device: AudioObject<Device>, info: CustomPropertyInfo) {
 
     // A CoreFoundation qualifier can't be left out, and the listener reads
     // without one
-    let needs_string = buffer_size_info(kAudioServerPlugInCustomPropertyDataTypeCFString);
+    let needs_string = buffer_size_info(CustomPropertyDataType::CFString);
     assert!(bad(device
         .get_custom(needs_string, Scope::Global, 0, None)
         .unwrap_err()));

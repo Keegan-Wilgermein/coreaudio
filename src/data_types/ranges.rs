@@ -1,5 +1,6 @@
 //! Value ranges and channel pairs
 
+use crate::raw::{FromRaw, IntoRaw};
 use objc2_core_audio_types::AudioValueRange;
 use std::ops::RangeInclusive;
 
@@ -16,8 +17,8 @@ pub struct BufferFrameSizeRange {
     max: u32,
 }
 
-impl From<AudioValueRange> for BufferFrameSizeRange {
-    fn from(value: AudioValueRange) -> Self {
+impl FromRaw<AudioValueRange> for BufferFrameSizeRange {
+    fn from_raw(value: AudioValueRange) -> Self {
         Self {
             min: value.mMinimum as u32,
             max: value.mMaximum as u32,
@@ -25,11 +26,11 @@ impl From<AudioValueRange> for BufferFrameSizeRange {
     }
 }
 
-impl From<BufferFrameSizeRange> for AudioValueRange {
-    fn from(value: BufferFrameSizeRange) -> Self {
-        Self {
-            mMinimum: value.min as f64,
-            mMaximum: value.max as f64,
+impl IntoRaw<AudioValueRange> for BufferFrameSizeRange {
+    fn into_raw(self) -> AudioValueRange {
+        AudioValueRange {
+            mMinimum: self.min as f64,
+            mMaximum: self.max as f64,
         }
     }
 }
@@ -64,8 +65,8 @@ pub struct SampleRateRange {
     max: f64,
 }
 
-impl From<AudioValueRange> for SampleRateRange {
-    fn from(value: AudioValueRange) -> Self {
+impl FromRaw<AudioValueRange> for SampleRateRange {
+    fn from_raw(value: AudioValueRange) -> Self {
         Self {
             min: value.mMinimum,
             max: value.mMaximum,
@@ -73,11 +74,11 @@ impl From<AudioValueRange> for SampleRateRange {
     }
 }
 
-impl From<SampleRateRange> for AudioValueRange {
-    fn from(value: SampleRateRange) -> Self {
-        Self {
-            mMinimum: value.min,
-            mMaximum: value.max,
+impl IntoRaw<AudioValueRange> for SampleRateRange {
+    fn into_raw(self) -> AudioValueRange {
+        AudioValueRange {
+            mMinimum: self.min,
+            mMaximum: self.max,
         }
     }
 }
@@ -106,8 +107,8 @@ pub struct DBRange {
     max: f64,
 }
 
-impl From<AudioValueRange> for DBRange {
-    fn from(value: AudioValueRange) -> Self {
+impl FromRaw<AudioValueRange> for DBRange {
+    fn from_raw(value: AudioValueRange) -> Self {
         Self {
             min: value.mMinimum,
             max: value.mMaximum,
@@ -115,11 +116,11 @@ impl From<AudioValueRange> for DBRange {
     }
 }
 
-impl From<DBRange> for AudioValueRange {
-    fn from(value: DBRange) -> Self {
-        Self {
-            mMinimum: value.min,
-            mMaximum: value.max,
+impl IntoRaw<AudioValueRange> for DBRange {
+    fn into_raw(self) -> AudioValueRange {
+        AudioValueRange {
+            mMinimum: self.min,
+            mMaximum: self.max,
         }
     }
 }

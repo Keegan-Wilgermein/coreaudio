@@ -89,6 +89,7 @@ pub struct Clock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Control;
 
+#[cfg(feature = "audio-units")]
 /// Marker for properties that belong to an audio unit
 ///
 /// An audio unit isn't an `AudioObject`, so these are used with an
@@ -172,7 +173,7 @@ impl<C: Object> AudioObject<C> {
 
     /// Reads a property value scoped to `C` compatible AudioObjects
     ///
-    /// The property constant must be [`ReadOnly`](crate::property::ReadOnly) or
+    /// The property constant must be [`ReadOnly`](crate::ReadOnly) or
     /// [`ReadWrite`]
     pub fn get_property<V, D, A, L, E>(
         &self,
@@ -340,7 +341,7 @@ impl<C: Object> AudioObject<C> {
     /// Writes a property value scoped to `C` compatible AudioObjects
     ///
     /// The property constant must be [`ReadWrite`] or
-    /// [`WriteOnly`](crate::property::WriteOnly)
+    /// [`WriteOnly`](crate::WriteOnly)
     pub fn set_property<V, D, A, L, E>(
         &self,
         property: Property<V, D, A, L, E>,
@@ -357,8 +358,8 @@ impl<C: Object> AudioObject<C> {
     /// Registers a listener for a property scoped to `C` compatible AudioObjects
     ///
     /// The property constant must be
-    /// [`Listenable`](crate::property::Listenable), and can't be
-    /// [`WriteOnly`](crate::property::WriteOnly): use
+    /// [`Listenable`](crate::Listenable), and can't be
+    /// [`WriteOnly`](crate::WriteOnly): use
     /// [`add_stateless_listener`](Self::add_stateless_listener) for those
     ///
     /// Drop the returned [`PropertyListener`] to
@@ -381,7 +382,7 @@ impl<C: Object> AudioObject<C> {
     ///
     /// Works like [`add_listener`](Self::add_listener), but it never reads the
     /// new value, so it also works on
-    /// [`WriteOnly`](crate::property::WriteOnly) properties
+    /// [`WriteOnly`](crate::WriteOnly) properties
     ///
     /// This is useful for cases where you need to know something changed,
     /// don't care what it changed to, and don't want the overhead of another
@@ -466,7 +467,7 @@ impl<C: Object> AudioObject<C> {
     /// # Safety
     /// Unlike the normal listener, this version
     /// will ignore whether the property is
-    /// - [`Listenable`](crate::property::Listenable)
+    /// - [`Listenable`](crate::Listenable)
     /// - Has an element
     /// - Has qualifier data
     /// - Is being called on the correct kind of device
@@ -494,7 +495,7 @@ impl<C: Object> AudioObject<C> {
     /// # Safety
     /// Unlike the normal listener, this version
     /// will ignore whether the property is
-    /// - [`Listenable`](crate::property::Listenable)
+    /// - [`Listenable`](crate::Listenable)
     /// - Has an element
     /// - Is being called on the correct kind of device
     ///

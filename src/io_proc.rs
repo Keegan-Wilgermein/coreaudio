@@ -17,6 +17,7 @@ use crate::{
     errors::{CoreAudioError, ErrorKind, OSStatusCheck},
     object::{AudioObject, Device},
     property::Qualifier,
+    raw::FromRaw,
     read::{read_struct, read_u32},
 };
 use objc2_core_audio::{
@@ -113,6 +114,7 @@ pub struct RegisteredBufferList {
 
 /// One buffer in a [`RegisteredBufferList`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RegisteredBuffer {
     /// The number of interleaved channels in the buffer
     pub channels: u32,
@@ -373,7 +375,7 @@ unsafe fn read_time(time: *const AudioTimeStamp) -> Time {
     if time.is_null() {
         Time::default()
     } else {
-        unsafe { time.read() }.into()
+        Time::from_raw(unsafe { time.read() })
     }
 }
 

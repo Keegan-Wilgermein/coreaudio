@@ -18,6 +18,7 @@ macro_rules! raw_enum {
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
         pub enum $name {
             $($(#[$variant_meta])* $variant,)*
             /// A value this crate doesn't know
@@ -53,7 +54,9 @@ mod ranges;
 mod scope;
 mod stream_format;
 mod time_format;
+#[cfg(feature = "audio-units")]
 mod unit;
+#[cfg(feature = "audio-units")]
 mod unit_enums;
 
 pub use channel_layout::*;
@@ -64,5 +67,7 @@ pub use ranges::*;
 pub use scope::*;
 pub use stream_format::*;
 pub use time_format::*;
+#[cfg(feature = "audio-units")]
 pub use unit::*;
+#[cfg(feature = "audio-units")]
 pub use unit_enums::*;

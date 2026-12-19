@@ -1,6 +1,7 @@
 //! Stream formats: sample encodings, format IDs/flags and stream descriptions
 
 use super::SampleRateRange;
+use crate::raw::{FromRaw, IntoRaw};
 use objc2_core_audio::AudioStreamRangedDescription;
 use objc2_core_audio_types::{
     AudioStreamBasicDescription, kAudioFormatAC3, kAudioFormatAES3, kAudioFormatALaw,
@@ -21,6 +22,7 @@ const I24_MAX: i32 = 2i32.pow(24 - 1) - 1;
 
 /// Numeric encoding of audio samples
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SampleEncoding {
     /// IEEE 754 floating-point
     Float,
@@ -36,6 +38,7 @@ pub enum SampleEncoding {
 /// Used by [`SampleFormat::resample`] to scale a normalised `f32` value into
 /// the target numeric type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SampleFormat {
     // Unsigned
     /// 8-bit unsigned integer
@@ -166,6 +169,7 @@ impl SampleFormat {
 
 /// MPEG-4 AAC sub-format variant
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AACFormat {
     /// Standard MPEG-4 AAC (LC profile)
     Standard,
@@ -191,6 +195,7 @@ pub enum AACFormat {
 /// Implements `From<u32>` and `Into<u32>` to round-trip through the CoreAudio
 /// four-char code representation
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum FormatId {
     /// Uncompressed linear PCM
     LinearPCM,
@@ -418,8 +423,8 @@ impl FormatFlags {
 /// Describes the complete audio format of a stream: sample rate, codec,
 /// channel count, bit depth, and layout
 /// Obtain one via
-/// [`STREAM_VIRTUAL_FORMAT`](crate::property::STREAM_VIRTUAL_FORMAT) or
-/// [`STREAM_PHYSICAL_FORMAT`](crate::property::STREAM_PHYSICAL_FORMAT)
+/// [`STREAM_VIRTUAL_FORMAT`](crate::STREAM_VIRTUAL_FORMAT) or
+/// [`STREAM_PHYSICAL_FORMAT`](crate::STREAM_PHYSICAL_FORMAT)
 ///
 /// ## Terminology
 ///
@@ -493,8 +498,8 @@ pub struct StreamDescription {
     reserved: u32,
 }
 
-impl From<AudioStreamBasicDescription> for StreamDescription {
-    fn from(value: AudioStreamBasicDescription) -> Self {
+impl FromRaw<AudioStreamBasicDescription> for StreamDescription {
+    fn from_raw(value: AudioStreamBasicDescription) -> Self {
         let format_id = FormatId::from(value.mFormatID);
         let flags = FormatFlags::from(value.mFormatFlags);
         let sample_format = SampleFormat::from(value.mBitsPerChannel, flags.encoding);
@@ -514,18 +519,18 @@ impl From<AudioStreamBasicDescription> for StreamDescription {
     }
 }
 
-impl From<StreamDescription> for AudioStreamBasicDescription {
-    fn from(val: StreamDescription) -> Self {
+impl IntoRaw<AudioStreamBasicDescription> for StreamDescription {
+    fn into_raw(self) -> AudioStreamBasicDescription {
         AudioStreamBasicDescription {
-            mSampleRate: val.sample_rate,
-            mFormatID: val.format_id.into(),
-            mFormatFlags: val.flags.into(),
-            mBytesPerPacket: val.bytes_per_packet,
-            mFramesPerPacket: val.frames_per_packet,
-            mBytesPerFrame: val.bytes_per_frame,
-            mChannelsPerFrame: val.channels_per_frame,
-            mBitsPerChannel: val.bits_per_channel,
-            mReserved: val.reserved,
+            mSampleRate: self.sample_rate,
+            mFormatID: self.format_id.into(),
+            mFormatFlags: self.flags.into(),
+            mBytesPerPacket: self.bytes_per_packet,
+            mFramesPerPacket: self.frames_per_packet,
+            mBytesPerFrame: self.bytes_per_frame,
+            mChannelsPerFrame: self.channels_per_frame,
+            mBitsPerChannel: self.bits_per_channel,
+            mReserved: self.reserved,
         }
     }
 }
@@ -670,20 +675,20 @@ pub struct StreamRangedDescription {
     sample_rate_range: SampleRateRange,
 }
 
-impl From<AudioStreamRangedDescription> for StreamRangedDescription {
-    fn from(value: AudioStreamRangedDescription) -> Self {
+impl FromRaw<AudioStreamRangedDescription> for StreamRangedDescription {
+    fn from_raw(value: AudioStreamRangedDescription) -> Self {
         Self {
-            stream_description: value.mFormat.into(),
-            sample_rate_range: value.mSampleRateRange.into(),
+            stream_description: StreamDescription::from_raw(value.mFormat),
+            sample_rate_range: SampleRateRange::from_raw(value.mSampleRateRange),
         }
     }
 }
 
-impl From<StreamRangedDescription> for AudioStreamRangedDescription {
-    fn from(value: StreamRangedDescription) -> Self {
-        Self {
-            mFormat: value.stream_description.into(),
-            mSampleRateRange: value.sample_rate_range.into(),
+impl IntoRaw<AudioStreamRangedDescription> for StreamRangedDescription {
+    fn into_raw(self) -> AudioStreamRangedDescription {
+        AudioStreamRangedDescription {
+            mFormat: self.stream_description.into_raw(),
+            mSampleRateRange: self.sample_rate_range.into_raw(),
         }
     }
 }
@@ -716,7 +721,7 @@ mod tests {
         let description = float_stereo();
         assert_eq!(description.sample_format(), Some(SampleFormat::F32));
 
-        let raw: AudioStreamBasicDescription = description.into();
+        let raw: AudioStreamBasicDescription = description.into_raw();
         assert_eq!(raw.mFormatID, kAudioFormatLinearPCM);
         assert_eq!(
             raw.mFormatFlags,
@@ -725,7 +730,7 @@ mod tests {
         assert_eq!(raw.mChannelsPerFrame, 2);
         assert_eq!(raw.mReserved, 0);
 
-        let back = StreamDescription::from(raw);
+        let back = StreamDescription::from_raw(raw);
         assert_eq!(back.sample_rate(), 48000.0);
         assert_eq!(back.bits_per_channel(), 32);
         assert_eq!(back.sample_format(), Some(SampleFormat::F32));

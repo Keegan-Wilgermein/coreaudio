@@ -8,6 +8,7 @@ use crate::{
     encode::{path_url, struct_bytes},
     errors::{CoreAudioError, ErrorKind, OSStatus, OSStatusCheck},
     property::{KeepAlive, Qualifier},
+    raw::{FromRaw, IntoRaw},
     read::read_struct,
 };
 use core_foundation::base::TCFType;
@@ -115,7 +116,7 @@ impl AudioFile {
 
     /// The format of the audio in the file
     pub fn format(&self) -> Result<StreamDescription, CoreAudioError> {
-        self.raw_format().map(StreamDescription::from)
+        self.raw_format().map(StreamDescription::from_raw)
     }
 
     /// The number of sample frames in the file
@@ -307,7 +308,7 @@ pub(crate) fn encode_scheduled_audio_slice(value: ScheduledAudioSlice) -> Qualif
     });
 
     let raw = RawSlice {
-        time: value.time.into(),
+        time: value.time.into_raw(),
         completion: Some(slice_completed),
         user_data: Arc::as_ptr(&state) as *mut c_void,
         flags: value.flags,
@@ -400,7 +401,7 @@ pub(crate) fn encode_scheduled_file_region(value: ScheduledFileRegion) -> Qualif
     let completion = value.completion.map(Box::new);
 
     let raw = RawRegion {
-        time: value.time.into(),
+        time: value.time.into_raw(),
         completion: completion.as_ref().map(|_| region_completed as _),
         user_data: completion.as_deref().map_or(null_mut(), |completion| {
             completion as *const RegionCompletion as *mut c_void

@@ -32,9 +32,10 @@
 //!   are passed to `get_property`, `set_property`, and `add_listener`
 //!   The type system enforces that you can't write to [`ReadOnly`] properties or
 //!   read [`WriteOnly`] ones, and only listen to listenable ones
-//! - **[`AudioUnit`]** runs an Audio Unit, such as an output, mixer or effect
+//! - **`AudioUnit`** runs an Audio Unit, such as an output, mixer or effect, with
+//!   the `audio-units` feature
 //!   It has the same property methods as an [`AudioObject`], for the constants
-//!   made for [`Unit`]
+//!   made for `Unit`
 //! - **[`PropertyListener`]** watches a property for changes, offering non-blocking,
 //!   blocking, and timeout-based polling
 //! - **[`StatelessPropertyListener`]** only reports that a property changed, without
@@ -43,6 +44,16 @@
 //!   to a closure, so nothing has to wait on a thread for it
 //! - **[`IOProc`]** wraps a CoreAudio I/O procedure, letting you register an audio
 //!   render callback and control playback
+//!
+//! ## Features
+//!
+//! Neither is on by default
+//!
+//! - **`audio-units`** adds Audio Units, their properties and their data types
+//!   It's unstable: anything behind it can change in a minor release, so pin the
+//!   minor version if you use it
+//! - **`process-tap`** adds process taps, and the aggregate devices that read them
+//!   It needs macOS 14.2 or later to compile
 //!
 //! ## Quick start
 //!
@@ -63,38 +74,42 @@
 
 // ---- Modules ------------
 #[cfg(feature = "process-tap")]
-pub mod app_tap_aggregate;
-pub mod audio_unit;
-pub(crate) mod buffer_list;
-pub mod data_types;
-pub mod device_aggregate;
-pub(crate) mod encode;
-pub mod errors;
-pub mod format;
-pub mod io_proc;
-pub mod listener;
-pub mod object;
-pub mod property;
-pub(crate) mod read;
+mod app_tap_aggregate;
+#[cfg(feature = "audio-units")]
+mod audio_unit;
+mod buffer_list;
+mod data_types;
+mod device_aggregate;
+mod encode;
+mod errors;
+mod format;
+mod io_proc;
+mod listener;
+mod object;
+mod property;
+mod raw;
+mod read;
+mod run_loop;
 #[cfg(feature = "process-tap")]
-pub mod tap;
-pub mod traits;
-pub mod workgroup;
+mod tap;
+mod traits;
+mod workgroup;
 
 // ---- Re-exports ------------
 
 // Data types
 pub use data_types::{
-    AACFormat, BufferByteSizeRange, BufferFrameSizeRange, ChannelDescription, ChannelLabel,
-    ChannelLayout, ChannelLayoutTag, ChannelPair, ClockAlgorithm, CustomPropertyDataType,
-    CustomPropertyInfo, CustomValue, DBRange, FormatFlags, FormatId, HogMode, IOProcStreamUsage,
-    PowerHint, PropertyAddress, PropertyList, SMPTETime, SMPTETimeKind, SMPTETimeStatus,
-    SampleEncoding, SampleFormat, SampleRateRange, Scope, SliderRange, StreamDescription,
-    StreamRangedDescription, TerminalType, Time, TimeFlags, TransportType, ValueTranslation,
-    VolumeTransferFunction,
+    AACFormat, AudioObjectID, BufferByteSizeRange, BufferFrameSizeRange, ChannelDescription,
+    ChannelLabel, ChannelLayout, ChannelLayoutTag, ChannelPair, ClockAlgorithm,
+    CustomPropertyDataType, CustomPropertyInfo, CustomValue, DBRange, FormatFlags, FormatId,
+    HogMode, IOProcStreamUsage, PowerHint, PropertyAddress, PropertyList, SMPTETime, SMPTETimeKind,
+    SMPTETimeStatus, SampleEncoding, SampleFormat, SampleRateRange, Scope, SliderRange,
+    StreamDescription, StreamRangedDescription, TerminalType, Time, TimeFlags, TransportType,
+    ValueTranslation, VolumeTransferFunction,
 };
 
 // Audio Unit data types
+#[cfg(feature = "audio-units")]
 pub use data_types::{
     AttenuationCurve, ChannelSupport, CocoaViewInfo, ComponentDescription, DependentParameter,
     DistanceAttenuation, DuckingConfiguration, DuckingLevel, FrequencyResponseBin, InstrumentKind,
@@ -118,12 +133,15 @@ pub use format::{
 };
 
 // Objects
+#[cfg(feature = "audio-units")]
+pub use object::Unit;
 pub use object::{
     AudioBox, AudioObject, Clock, Control, Device, Global, Plugin, Process, Stream, SubTap, System,
-    Tap, Unit,
+    Tap,
 };
 
 // Audio Units
+#[cfg(feature = "audio-units")]
 pub use audio_unit::{
     AudioComponent, AudioFile, AudioUnit, HostBeat, HostMusicalTime, HostTransport,
     InputSamplesInOutputCallback, MIDICallbacks, MIDIEventListCallback, MIDIEventPacket,
@@ -133,7 +151,8 @@ pub use audio_unit::{
     UnitFunctionPointer, UnitHostCallbacks, UnitRender, UnitRenderCallback, ViewControllerRequest,
 };
 
-// OS workgroups
+// Run loops and OS workgroups
+pub use run_loop::RunLoop;
 pub use workgroup::OSWorkgroup;
 
 // Aggregate devices
@@ -349,6 +368,7 @@ pub use property::{
 };
 
 // Property constants — Audio Unit
+#[cfg(feature = "audio-units")]
 pub use property::{
     AUDIO_MIX_ENABLE_SPATIALIZATION, AUDIO_MIX_SPATIAL_METADATA,
     CONVERTER_SAMPLE_RATE_CONVERTER_COMPLEXITY, DEFERRED_RENDERER_EXTRA_LATENCY,

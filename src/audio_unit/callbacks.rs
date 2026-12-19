@@ -13,6 +13,7 @@ use crate::{
     encode::struct_bytes,
     errors::{CoreAudioError, ErrorKind, OSStatus, OSStatusCheck},
     property::{KeepAlive, Qualifier},
+    raw::FromRaw,
 };
 use block2::RcBlock;
 use objc2_audio_toolbox::{
@@ -104,7 +105,7 @@ pub struct UnitRender<'a> {
 impl UnitRender<'_> {
     /// The time the first frame is for
     pub fn time(&self) -> Time {
-        unsafe { self.time_stamp.as_ref() }.into()
+        Time::from_raw(unsafe { *self.time_stamp.as_ref() })
     }
 
     /// The bus the audio is for, or comes from
@@ -459,6 +460,7 @@ unsafe extern "C-unwind" fn host_transport_2(
 
 /// One MIDI 1.0 packet from an audio unit
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MIDIPacket<'a> {
     /// When the events happen, in samples from the start of the render
     pub time: u64,
@@ -560,7 +562,7 @@ unsafe extern "C-unwind" fn midi_output(
     let callback = unsafe { &*(user_data as *const MIDIOutputClosure) };
     if !list.is_null() {
         let time = unsafe { time_stamp.as_ref() }
-            .map(Time::from)
+            .map(|time| Time::from_raw(*time))
             .unwrap_or_default();
         callback(time, output, unsafe { MIDIPackets::new(list) });
     }
@@ -569,6 +571,7 @@ unsafe extern "C-unwind" fn midi_output(
 
 /// One packet of Universal MIDI from an audio unit
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MIDIEventPacket<'a> {
     /// When the events happen, relative to the time of the whole list
     pub time: u64,
@@ -694,7 +697,7 @@ unsafe extern "C-unwind" fn input_samples(
     last: f64,
 ) {
     let callback: &InputSamplesClosure = unsafe { user_data.cast().as_ref() };
-    callback(unsafe { time_stamp.as_ref() }.into(), first, last);
+    callback(Time::from_raw(unsafe { *time_stamp.as_ref() }), first, last);
 }
 
 /// The closure inside [`MIDICallbacks`] for ordinary messages
@@ -711,6 +714,7 @@ struct MIDIInputClosures {
 
 /// A MIDI message from a host app
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MIDIInputEvent {
     /// The status byte
     pub status: u32,
