@@ -1,6 +1,6 @@
 //! # Listener
 //!
-//! Both kinds of listener, driven by changing the test device's sample rate
+//! Every kind of listener, driven by changing the test device's sample rate
 
 use super::CHANGE_TIMEOUT;
 use coreaudio::{
@@ -14,6 +14,7 @@ pub fn run(device: AudioObject<Device>) {
     let other = other_rate(device, original);
 
     property_listener(device, original, other);
+    stateless_listener(device, original, other);
     callback_listener(device, original, other);
 
     assert_eq!(
@@ -65,6 +66,28 @@ fn property_listener(device: AudioObject<Device>, original: f64, other: f64) {
     // Everything has been taken off the queue
     assert!(listener.all_since_last_check().is_empty());
     listener.remove();
+}
+
+/// Only says that something changed, not what it changed to
+fn stateless_listener(device: AudioObject<Device>, original: f64, other: f64) {
+    let listener = device
+        .add_stateless_listener(DEVICE_NOMINAL_SAMPLE_RATE)
+        .unwrap();
+
+    // Nothing has changed yet
+    assert!(listener.latest().is_none());
+    assert_eq!(listener.changes_since_last_check(), 0);
+
+    for rate in [other, original] {
+        device
+            .set_property(DEVICE_NOMINAL_SAMPLE_RATE, rate)
+            .unwrap();
+        listener.block_for_duration(CHANGE_TIMEOUT).unwrap();
+        assert_eq!(
+            device.get_property(DEVICE_NOMINAL_SAMPLE_RATE).unwrap(),
+            rate
+        );
+    }
 }
 
 fn callback_listener(device: AudioObject<Device>, original: f64, other: f64) {

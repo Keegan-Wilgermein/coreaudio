@@ -15,17 +15,19 @@
 
 // ---- Imports ------------
 use crate::{
-    errors::{CoreAudioError, OSStatusCheck},
+    encode::struct_bytes,
+    errors::{CoreAudioError, ErrorKind, OSStatusCheck},
     object::{AudioObject, Process, Tap},
-    property::TAP_UID,
+    property::{Qualifier, TAP_UID},
+    read::read_struct,
 };
-use objc2::AllocAnyThread;
+use objc2::{AllocAnyThread, rc::Retained, runtime::NSObjectProtocol, sel};
 use objc2_core_audio::AudioObjectID;
 use objc2_core_audio::{
     AudioHardwareCreateProcessTap, AudioHardwareDestroyProcessTap, CATapDescription,
     CATapMuteBehavior,
 };
-use objc2_foundation::{NSArray, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSNumber, NSString, NSUUID};
 
 // ---- Enums ------------
 
@@ -51,7 +53,180 @@ impl From<TapMute> for CATapMuteBehavior {
     }
 }
 
+impl From<CATapMuteBehavior> for TapMute {
+    fn from(value: CATapMuteBehavior) -> Self {
+        match value {
+            CATapMuteBehavior::Muted => TapMute::Muted,
+            CATapMuteBehavior::MutedWhenTapped => TapMute::MutedWhenTapped,
+            _ => TapMute::Unmuted,
+        }
+    }
+}
+
 // ---- Structs ------------
+
+/// What a process tap captures, and how
+///
+/// Make a tap from one with [`ProcessTap::new`], or read and change an existing
+/// tap's with [`TAP_DESCRIPTION`](crate::TAP_DESCRIPTION)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TapDescription {
+    /// The name of the tap
+    pub name: String,
+    /// The processes to capture, or to leave out if `exclusive` is on
+    pub processes: Vec<AudioObject<Process>>,
+    /// The bundle IDs to capture or leave out along with `processes`
+    /// Only macOS 26 and later use them
+    pub bundle_ids: Vec<String>,
+    /// Whether to remember the processes' bundle IDs when they quit, and capture
+    /// them again once they're back
+    /// Only macOS 26 and later use it
+    pub restores_processes: bool,
+    /// Whether to capture every process except the listed ones
+    pub exclusive: bool,
+    /// What happens to the processes' own output
+    pub mute: TapMute,
+    /// Whether only this process can see the tap
+    pub private: bool,
+    /// Whether to mix the channels down to mono or stereo
+    pub mixdown: bool,
+    /// Whether the mixdown is mono rather than stereo
+    pub mono: bool,
+    /// The UID of the only device to capture, or `None` for all of them
+    pub device_uid: Option<String>,
+    /// The index of the only stream of that device to capture
+    pub stream: Option<u32>,
+    /// The tap's UID, for a description that was read from one
+    /// Writing the description back keeps it
+    uuid: Option<String>,
+}
+
+impl TapDescription {
+    /// Captures `processes` mixed down to stereo, as a tap only this process can
+    /// see
+    pub fn stereo_mixdown(processes: &[AudioObject<Process>]) -> Self {
+        Self {
+            processes: processes.to_vec(),
+            private: true,
+            mixdown: true,
+            ..Self::default()
+        }
+    }
+
+    /// Captures every process except `processes` mixed down to stereo, as a tap
+    /// only this process can see
+    pub fn stereo_global(processes: &[AudioObject<Process>]) -> Self {
+        Self {
+            exclusive: true,
+            ..Self::stereo_mixdown(processes)
+        }
+    }
+
+    /// Captures what `processes` play into stream `stream` of the device with
+    /// UID `device_uid`, channel for channel, as a tap only this process can see
+    pub fn device_stream(
+        processes: &[AudioObject<Process>],
+        device_uid: impl Into<String>,
+        stream: u32,
+    ) -> Self {
+        Self {
+            processes: processes.to_vec(),
+            private: true,
+            device_uid: Some(device_uid.into()),
+            stream: Some(stream),
+            ..Self::default()
+        }
+    }
+
+    /// Copies what an Objective-C description holds
+    fn from_raw(raw: &CATapDescription) -> Self {
+        unsafe {
+            Self {
+                name: raw.name().to_string(),
+                processes: raw
+                    .processes()
+                    .to_vec()
+                    .iter()
+                    .map(|id| AudioObject::from(id.as_u32()))
+                    .collect(),
+                bundle_ids: if raw.respondsToSelector(sel!(bundleIDs)) {
+                    raw.bundleIDs()
+                        .to_vec()
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                restores_processes: raw.respondsToSelector(sel!(isProcessRestoreEnabled))
+                    && raw.isProcessRestoreEnabled(),
+                exclusive: raw.isExclusive(),
+                mute: raw.isMuted().into(),
+                private: raw.isPrivate(),
+                mixdown: raw.isMixdown(),
+                mono: raw.isMono(),
+                device_uid: raw.deviceUID().map(|uid| uid.to_string()),
+                stream: raw.stream().map(|stream| stream.as_u32()),
+                uuid: Some(raw.UUID().UUIDString().to_string()),
+            }
+        }
+    }
+
+    /// Makes the Objective-C description CoreAudio takes
+    fn to_raw(&self) -> Retained<CATapDescription> {
+        unsafe {
+            let raw = CATapDescription::new();
+            raw.setName(&NSString::from_str(&self.name));
+            raw.setProcesses(&process_ids(&self.processes));
+            if raw.respondsToSelector(sel!(setBundleIDs:)) {
+                let ids: Vec<_> = self
+                    .bundle_ids
+                    .iter()
+                    .map(|id| NSString::from_str(id))
+                    .collect();
+                raw.setBundleIDs(&NSArray::from_retained_slice(&ids));
+            }
+            if raw.respondsToSelector(sel!(setProcessRestoreEnabled:)) {
+                raw.setProcessRestoreEnabled(self.restores_processes);
+            }
+            raw.setExclusive(self.exclusive);
+            raw.setMuteBehavior(self.mute.into());
+            raw.setPrivate(self.private);
+            raw.setMixdown(self.mixdown);
+            raw.setMono(self.mono);
+            raw.setDeviceUID(
+                self.device_uid
+                    .as_deref()
+                    .map(NSString::from_str)
+                    .as_deref(),
+            );
+            raw.setStream(self.stream.map(NSNumber::new_u32).as_deref());
+            if let Some(uuid) = &self.uuid
+                && let Some(uuid) = NSUUID::from_string(&NSString::from_str(uuid))
+            {
+                raw.setUUID(&uuid);
+            }
+            raw
+        }
+    }
+}
+
+/// Reads a `CATapDescription` reference from `bytes` and copies what it holds
+///
+/// CoreAudio hands the caller ownership of the description, so it is released
+/// here
+pub(crate) fn read_tap_description(bytes: &[u8]) -> Result<TapDescription, CoreAudioError> {
+    let pointer: usize = unsafe { read_struct(bytes) }?;
+    unsafe { Retained::from_raw(pointer as *mut CATapDescription) }
+        .map(|raw| TapDescription::from_raw(&raw))
+        .ok_or_else(|| CoreAudioError::from_error_kind(ErrorKind::DataConversion))
+}
+
+/// Encodes a [`TapDescription`] as a reference to a `CATapDescription`
+pub(crate) fn encode_tap_description(value: TapDescription) -> Qualifier {
+    let raw = value.to_raw();
+    Qualifier::holding(struct_bytes(Retained::as_ptr(&raw) as usize), raw)
+}
 
 /// A process tap, destroyed when dropped
 pub struct ProcessTap {
@@ -60,6 +235,13 @@ pub struct ProcessTap {
 }
 
 impl ProcessTap {
+    /// Makes a tap from a description
+    ///
+    /// The description's name, mute and privacy are used as they are
+    pub fn new(description: &TapDescription) -> Result<Self, CoreAudioError> {
+        Self::create_raw(&description.to_raw())
+    }
+
     /// Taps `processes` mixed down to stereo, named `name`, with `mute`
     /// applied to their own output
     /// The tap is private to this process
@@ -109,13 +291,17 @@ impl ProcessTap {
         name: &str,
         mute: TapMute,
     ) -> Result<Self, CoreAudioError> {
-        let mut id: AudioObjectID = 0;
         unsafe {
             description.setName(&NSString::from_str(name));
             description.setPrivate(true);
             description.setMuteBehavior(mute.into());
-            AudioHardwareCreateProcessTap(Some(description), &mut id).check()?;
         }
+        Self::create_raw(description)
+    }
+
+    fn create_raw(description: &CATapDescription) -> Result<Self, CoreAudioError> {
+        let mut id: AudioObjectID = 0;
+        unsafe { AudioHardwareCreateProcessTap(Some(description), &mut id).check()? };
 
         let tap = AudioObject::<Tap>::from(id);
         let uid = match tap.get_property(TAP_UID) {
@@ -142,7 +328,7 @@ impl ProcessTap {
 }
 
 /// The process object IDs as the `NSArray<NSNumber>` a tap description takes
-fn process_ids(processes: &[AudioObject<Process>]) -> objc2::rc::Retained<NSArray<NSNumber>> {
+fn process_ids(processes: &[AudioObject<Process>]) -> Retained<NSArray<NSNumber>> {
     let ids: Vec<_> = processes
         .iter()
         .map(|process| NSNumber::new_u32(process.id()))
@@ -155,5 +341,42 @@ impl Drop for ProcessTap {
         unsafe {
             AudioHardwareDestroyProcessTap(self.tap.id());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything in a description survives being made into an Objective-C
+    /// object and read back
+    #[test]
+    fn description_round_trip() {
+        let description = TapDescription {
+            name: "Test".to_string(),
+            exclusive: true,
+            mute: TapMute::MutedWhenTapped,
+            mono: true,
+            ..TapDescription::stereo_mixdown(&[AudioObject::from(12), AudioObject::from(34)])
+        };
+        let read = TapDescription::from_raw(&description.to_raw());
+        assert!(read.uuid.is_some());
+
+        // A new description has no UUID until it's made into an object
+        assert_eq!(
+            TapDescription {
+                uuid: None,
+                ..read.clone()
+            },
+            description
+        );
+        // One that was read keeps the same one
+        assert_eq!(TapDescription::from_raw(&read.to_raw()), read);
+
+        let description = TapDescription::device_stream(&[AudioObject::from(12)], "uid", 1);
+        let read = TapDescription::from_raw(&description.to_raw());
+        assert_eq!(read.device_uid.as_deref(), Some("uid"));
+        assert_eq!(read.stream, Some(1));
+        assert!(!read.mixdown);
     }
 }

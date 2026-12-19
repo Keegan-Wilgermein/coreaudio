@@ -1,4 +1,4 @@
-//! Error types for CoreAudio HAL operations
+//! Error types for CoreAudio HAL and Audio Unit operations
 //!
 //! [`CoreAudioError`] is the single error type returned throughout the crate
 //! It wraps an [`ErrorKind`] for pattern matching and an `OSStatus` code for
@@ -9,6 +9,17 @@
 #![forbid(unsafe_code)]
 
 // ---- Imports ------------
+use objc2_audio_toolbox::{
+    kAudioComponentErr_InstanceInvalidated, kAudioComponentErr_NotPermitted,
+    kAudioUnitErr_CannotDoInCurrentContext, kAudioUnitErr_FailedInitialization,
+    kAudioUnitErr_FileNotSpecified, kAudioUnitErr_FormatNotSupported, kAudioUnitErr_Initialized,
+    kAudioUnitErr_InvalidElement, kAudioUnitErr_InvalidFile, kAudioUnitErr_InvalidFilePath,
+    kAudioUnitErr_InvalidParameter, kAudioUnitErr_InvalidParameterValue,
+    kAudioUnitErr_InvalidProperty, kAudioUnitErr_InvalidPropertyValue, kAudioUnitErr_InvalidScope,
+    kAudioUnitErr_NoConnection, kAudioUnitErr_PropertyNotInUse, kAudioUnitErr_PropertyNotWritable,
+    kAudioUnitErr_TooManyFramesToProcess, kAudioUnitErr_Unauthorized, kAudioUnitErr_Uninitialized,
+    kAudioUnitErr_UnknownFileType,
+};
 use objc2_core_audio::{
     kAudioHardwareBadDeviceError, kAudioHardwareBadObjectError, kAudioHardwareBadPropertySizeError,
     kAudioHardwareBadStreamError, kAudioHardwareIllegalOperationError, kAudioHardwareNotReadyError,
@@ -100,6 +111,43 @@ pub enum ErrorKind {
     HogModeConversion,
     /// Failed to interpret bytes as an `AudioChannelLayout`
     ChannelLayoutConversion,
+    /// The data is too short, or holds a null reference, for the type the
+    /// property is meant to have
+    DataConversion,
+    /// The property's value can only be written, never read
+    NotReadable,
+
+    // ---- Audio Unit errors ------------
+    /// No installed audio component matches the description
+    ComponentNotFound,
+    /// The audio unit doesn't have this parameter
+    InvalidParameter,
+    /// The audio unit doesn't have this element (bus)
+    InvalidElement,
+    /// The audio unit has nothing connected to provide its input
+    NoConnection,
+    /// The audio unit couldn't be initialised
+    FailedInitialization,
+    /// More frames were asked for than the unit's maximum frames per slice
+    TooManyFrames,
+    /// The audio unit can't use the file
+    InvalidFile,
+    /// The audio unit has to be initialised first
+    NotInitialized,
+    /// The audio unit has to be uninitialised first
+    AlreadyInitialized,
+    /// The audio unit can't do this at the moment, or on this thread
+    WrongContext,
+    /// The audio unit rejected the value
+    InvalidValue,
+    /// The property exists, but has no value at the moment
+    PropertyNotInUse,
+    /// The audio unit's extension crashed or was shut down
+    UnitInvalidated,
+
+    // ---- Workgroup errors ------------
+    /// The thread couldn't join the OS workgroup
+    WorkgroupJoin,
 
     // ---- Listener errors ------------
     /// The listener's internal channel was closed unexpectedly
@@ -123,7 +171,7 @@ pub enum ErrorKind {
 
 // ---- Structs ------------
 
-/// An error returned by a CoreAudio HAL operation
+/// An error returned by a CoreAudio HAL or Audio Unit operation
 ///
 /// Contains an [`ErrorKind`] for structured matching and the raw `OSStatus`
 /// code for cases where the kind is [`ErrorKind::Unknown`] or more detail is
@@ -167,6 +215,28 @@ impl From<OSStatus> for CoreAudioError {
             kAudioHardwareNotReadyError => ErrorKind::NotReady,
             kAudioHardwareUnsupportedFormatError => ErrorKind::UnsupportedFormat,
             kAudioHardwarePermissionsError => ErrorKind::Permissions,
+            kAudioUnitErr_InvalidProperty => ErrorKind::UnknownProperty,
+            kAudioUnitErr_InvalidParameter | kAudioUnitErr_InvalidParameterValue => {
+                ErrorKind::InvalidParameter
+            }
+            kAudioUnitErr_InvalidElement => ErrorKind::InvalidElement,
+            kAudioUnitErr_NoConnection => ErrorKind::NoConnection,
+            kAudioUnitErr_FailedInitialization => ErrorKind::FailedInitialization,
+            kAudioUnitErr_TooManyFramesToProcess => ErrorKind::TooManyFrames,
+            kAudioUnitErr_InvalidFile
+            | kAudioUnitErr_UnknownFileType
+            | kAudioUnitErr_FileNotSpecified
+            | kAudioUnitErr_InvalidFilePath => ErrorKind::InvalidFile,
+            kAudioUnitErr_FormatNotSupported => ErrorKind::UnsupportedFormat,
+            kAudioUnitErr_Uninitialized => ErrorKind::NotInitialized,
+            kAudioUnitErr_InvalidScope => ErrorKind::BadScope,
+            kAudioUnitErr_PropertyNotWritable => ErrorKind::IllegalOperation,
+            kAudioUnitErr_CannotDoInCurrentContext => ErrorKind::WrongContext,
+            kAudioUnitErr_InvalidPropertyValue => ErrorKind::InvalidValue,
+            kAudioUnitErr_PropertyNotInUse => ErrorKind::PropertyNotInUse,
+            kAudioUnitErr_Initialized => ErrorKind::AlreadyInitialized,
+            kAudioUnitErr_Unauthorized | kAudioComponentErr_NotPermitted => ErrorKind::Permissions,
+            kAudioComponentErr_InstanceInvalidated => ErrorKind::UnitInvalidated,
             _ => ErrorKind::Unknown,
         };
 

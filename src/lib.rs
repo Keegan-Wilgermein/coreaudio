@@ -1,12 +1,13 @@
 //! # coreaudio
 //!
 //! A safe, idiomatic Rust wrapper around the macOS CoreAudio Hardware Abstraction Layer (HAL)
+//! and Audio Units
 //!
 //! This crate models the CoreAudio object hierarchy — system, devices, and streams — as
 //! generic [`AudioObject<T>`] types, where the type parameter determines which properties
 //! and operations are available
 //! Properties carry compile-time metadata encoding their value type, access
-//! mode (read-only vs read-write), and whether they support listeners, so
+//! mode (read-only, read-write or write-only), and whether they support listeners, so
 //! invalid operations are caught at compile time rather than at runtime
 //!
 //! ## Core concepts
@@ -23,11 +24,17 @@
 //! - **[`DeviceAggregateDevice`]** combines several devices into one that is read and
 //!   written through a single IO proc
 //!   With the `process-tap` feature, `ProcessTap` captures an app's audio and an
-//!   [`AppTapAggregateDevice`] makes it readable
+//!   `AppTapAggregateDevice` makes it readable
+//! - **[`AudioObject<AudioBox>`]**, **[`AudioObject<Clock>`]**, **[`AudioObject<Plugin>`]** and
+//!   **[`AudioObject<Control>`]** represent the less common objects
+//!   List them with `boxes()`, `clocks()`, `plugins()` and `controls()`
 //! - **[`Property`] constants** (e.g. [`DEVICE_NAME`], [`DEVICE_NOMINAL_SAMPLE_RATE`])
 //!   are passed to `get_property`, `set_property`, and `add_listener`
-//!   The type system enforces that you can only write to read-write properties
-//!   and only listen to listenable ones
+//!   The type system enforces that you can't write to [`ReadOnly`] properties or
+//!   read [`WriteOnly`] ones, and only listen to listenable ones
+//! - **[`AudioUnit`]** runs an Audio Unit, such as an output, mixer or effect
+//!   It has the same property methods as an [`AudioObject`], for the constants
+//!   made for [`Unit`]
 //! - **[`PropertyListener`]** watches a property for changes, offering non-blocking,
 //!   blocking, and timeout-based polling
 //! - **[`StatelessPropertyListener`]** only reports that a property changed, without
@@ -57,6 +64,8 @@
 // ---- Modules ------------
 #[cfg(feature = "process-tap")]
 pub mod app_tap_aggregate;
+pub mod audio_unit;
+pub(crate) mod buffer_list;
 pub mod data_types;
 pub mod device_aggregate;
 pub(crate) mod encode;
@@ -70,16 +79,34 @@ pub(crate) mod read;
 #[cfg(feature = "process-tap")]
 pub mod tap;
 pub mod traits;
+pub mod workgroup;
 
 // ---- Re-exports ------------
 
 // Data types
 pub use data_types::{
-    AACFormat, BufferFrameSizeRange, ChannelDescription, ChannelLabel, ChannelLayout,
-    ChannelLayoutTag, ChannelPair, ClockAlgorithm, CustomPropertyDataType, CustomPropertyInfo,
-    CustomValue, DBRange, FormatFlags, FormatId, HogMode, PowerHint, PropertyList, SMPTETime,
-    SMPTETimeKind, SMPTETimeStatus, SampleEncoding, SampleFormat, SampleRateRange, Scope,
-    StreamDescription, StreamRangedDescription, TerminalType, Time, TimeFlags, TransportType,
+    AACFormat, BufferByteSizeRange, BufferFrameSizeRange, ChannelDescription, ChannelLabel,
+    ChannelLayout, ChannelLayoutTag, ChannelPair, ClockAlgorithm, CustomPropertyDataType,
+    CustomPropertyInfo, CustomValue, DBRange, FormatFlags, FormatId, HogMode, IOProcStreamUsage,
+    PowerHint, PropertyAddress, PropertyList, SMPTETime, SMPTETimeKind, SMPTETimeStatus,
+    SampleEncoding, SampleFormat, SampleRateRange, Scope, SliderRange, StreamDescription,
+    StreamRangedDescription, TerminalType, Time, TimeFlags, TransportType, ValueTranslation,
+    VolumeTransferFunction,
+};
+
+// Audio Unit data types
+pub use data_types::{
+    AttenuationCurve, ChannelSupport, CocoaViewInfo, ComponentDescription, DependentParameter,
+    DistanceAttenuation, DuckingConfiguration, DuckingLevel, FrequencyResponseBin, InstrumentKind,
+    MIDIControlMapping, MIDIProtocol, MatrixDimensions, MeterClipping, MixerDistanceParams,
+    NetSendFormat, OfflinePreflight, OtherPluginDescription, OtherPluginFormat,
+    ParameterMIDIMapping, ParameterMIDIMappingFlags, ParameterUnit, ParameterValueTranslation,
+    PersonalizedHRTFMode, PointSourceInHeadMode, RemoteControlEvent, ReverbRoomType,
+    SampleRateConverterComplexity, SamplerBankPreset, SamplerInstrument, SpatialMixerOutputType,
+    SpatialMixerRenderingFlags, SpatialMixerSourceMode, SpatializationAlgorithm,
+    SpeakerConfiguration, SpeechActivity, UnitHostIdentifier, UnitParameter, UnitParameterFlags,
+    UnitParameterHistory, UnitParameterInfo, UnitParameterName, UnitParameterString,
+    UnitParameterValue, UnitPreset, UnitScope, UnitStartTime,
 };
 
 // Errors
@@ -91,10 +118,23 @@ pub use format::{
 };
 
 // Objects
-//
-// `object::Box` is left out because it would replace the standard `Box` for
-// anyone using `coreaudio::*`
-pub use object::{AudioObject, Clock, Device, Global, Plugin, Process, Stream, System, Tap, Unit};
+pub use object::{
+    AudioBox, AudioObject, Clock, Control, Device, Global, Plugin, Process, Stream, SubTap, System,
+    Tap, Unit,
+};
+
+// Audio Units
+pub use audio_unit::{
+    AudioComponent, AudioFile, AudioUnit, HostBeat, HostMusicalTime, HostTransport,
+    InputSamplesInOutputCallback, MIDICallbacks, MIDIEventListCallback, MIDIEventPacket,
+    MIDIEvents, MIDIInputEvent, MIDIOutputCallback, MIDIPacket, MIDIPackets,
+    MutedSpeechActivityListener, RemoteControlEventListener, RenderContextObserver,
+    ScheduledAudioSlice, ScheduledFileRegion, UnitConnection, UnitExternalBuffer,
+    UnitFunctionPointer, UnitHostCallbacks, UnitRender, UnitRenderCallback, ViewControllerRequest,
+};
+
+// OS workgroups
+pub use workgroup::OSWorkgroup;
 
 // Aggregate devices
 #[cfg(feature = "process-tap")]
@@ -103,7 +143,7 @@ pub use device_aggregate::DeviceAggregateDevice;
 
 // Process taps
 #[cfg(feature = "process-tap")]
-pub use tap::{ProcessTap, TapMute};
+pub use tap::{ProcessTap, TapDescription, TapMute};
 
 // Listener
 pub use listener::{
@@ -111,18 +151,18 @@ pub use listener::{
 };
 
 // IO Proc
-pub use io_proc::{AudioBuffer, IOProc};
+pub use io_proc::{AudioBuffer, IOProc, RegisteredBuffer, RegisteredBufferList};
 
 // Property type and markers
 pub use property::{
     Listenable, NeedBoth, NeedElement, NeedQualifier, NoExtra, Property, Qualifier, ReadOnly,
-    ReadWrite, Silent,
+    ReadWrite, Silent, WriteOnly,
 };
 
 // Traits
 pub use traits::{
     CanListen, HasAllData, IntoQualifierBytes, MissingElement, MissingQualifier, Object,
-    ObjectCompatibleWith, ValidSampleRates, Writeable,
+    ObjectCompatibleWith, Readable, ValidSampleRates, Writeable,
 };
 
 // Property constants — AudioObject (global)
@@ -272,7 +312,9 @@ pub use property::{
 };
 
 // Property constants — Tap
-pub use property::{TAP_DESCRIPTION, TAP_FORMAT, TAP_UID};
+#[cfg(feature = "process-tap")]
+pub use property::TAP_DESCRIPTION;
+pub use property::{TAP_FORMAT, TAP_UID};
 
 // Property constants — Box
 pub use property::{

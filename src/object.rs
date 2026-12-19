@@ -3,7 +3,7 @@
 //! The central type is [`AudioObject<T>`], where `T` is a marker that selects
 //! which methods are available
 //! The markers are [`System`], [`Device`], [`Stream`], [`Process`], [`Tap`],
-//! and [`Global`]
+//! [`SubTap`], [`Plugin`], [`AudioBox`], [`Clock`], [`Control`], and [`Global`]
 //! Property access, listener registration, and I/O proc creation are all gated
 //! through the type system so invalid operations are rejected at compile time
 
@@ -11,11 +11,25 @@
 
 // ---- Imports ------------
 use crate::{
-    data_types::{CustomPropertyDataType, CustomPropertyInfo, CustomValue, PropertySize, Scope}, encode::{encode_bytes, encode_custom}, errors::{CoreAudioError, ErrorKind, OSStatusCheck}, io_proc::{AudioBuffer, IOProc}, listener::{CallbackListener, CustomCallbackListener, PropertyListener, StatelessPropertyListener}, property::{
-        DEVICE_INPUT_STREAMS, DEVICE_OUTPUT_STREAMS, NoExtra, Property, ReadWrite,
-        SYSTEM_DEFAULT_INPUT, SYSTEM_DEFAULT_OUTPUT, SYSTEM_DEVICES, SYSTEM_PROCESS_OBJECT_LIST,
-        Silent,
-    }, read::{read_bytes, read_custom}, traits::{CanListen, HasAllData, IntoNonNull, Object, ObjectCompatibleWith, PtrIntoNonNull, Writeable},
+    data_types::{CustomPropertyDataType, CustomPropertyInfo, CustomValue, PropertySize, Scope},
+    encode::{encode_bytes, encode_custom},
+    errors::{CoreAudioError, ErrorKind, OSStatusCheck},
+    io_proc::{AudioBuffer, IOProc},
+    listener::{
+        CallbackListener, CustomCallbackListener, PropertyListener, StatelessPropertyListener,
+    },
+    property::{
+        BOX_CLOCK_DEVICE_LIST, BOX_DEVICE_LIST, CLOCK_CONTROL_LIST, DEVICE_CONTROL_LIST,
+        DEVICE_INPUT_STREAMS, DEVICE_OUTPUT_STREAMS, NoExtra, PLUGIN_BOX_LIST,
+        PLUGIN_CLOCK_DEVICE_LIST, PLUGIN_DEVICE_LIST, Property, ReadWrite, SYSTEM_BOX_LIST,
+        SYSTEM_CLOCK_DEVICE_LIST, SYSTEM_DEFAULT_INPUT, SYSTEM_DEFAULT_OUTPUT, SYSTEM_DEVICES,
+        SYSTEM_PLUGIN_LIST, SYSTEM_PROCESS_OBJECT_LIST, SYSTEM_TRANSPORT_MANAGER_LIST, Silent,
+    },
+    read::{read_bytes, read_custom},
+    traits::{
+        CanListen, HasAllData, IntoNonNull, Object, ObjectCompatibleWith, PtrIntoNonNull, Readable,
+        Writeable,
+    },
 };
 use objc2_core_audio::{
     AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
@@ -31,7 +45,7 @@ use std::{ffi::c_void, marker::PhantomData, ptr::null};
 /// and apply equally to system objects, devices, and streams
 ///
 /// A `Property<_, Global, _, _, _>` constant can be used with any `AudioObject`
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Global;
 
 /// Marker for [`AudioObject`] granting access to system-wide HAL properties
@@ -40,56 +54,91 @@ pub struct Global;
 ///
 /// It exposes device enumeration, default device selection, and global HAL
 /// state
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct System;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Marker for [`AudioObject`] granting access to HAL plug-in properties
+///
+/// Transport managers are plug-ins too, and use the same marker
+/// Obtain them from [`AudioObject::<System>::plugins`] or
+/// [`AudioObject::<System>::transport_managers`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Plugin;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Marker for [`AudioObject`] granting access to audio box properties
+///
+/// A box is a piece of hardware that holds other devices, such as an interface
+/// with several of them
+/// Obtain them from [`AudioObject::<System>::boxes`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AudioBox;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Marker for [`AudioObject`] granting access to clock device properties
+///
+/// A clock device keeps time for other devices, and has no streams of its own
+/// Obtain them from [`AudioObject::<System>::clocks`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Clock;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Marker for [`AudioObject`] granting access to control properties
+///
+/// A control is a single adjustable part of a device or clock: a slider, level,
+/// boolean, selector or stereo pan
+/// Obtain them from [`AudioObject::<Device>::controls`] or
+/// [`AudioObject::<Clock>::controls`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Control;
+
+/// Marker for properties that belong to an audio unit
+///
+/// An audio unit isn't an `AudioObject`, so these are used with an
+/// [`AudioUnit`](crate::AudioUnit) instead
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Unit;
 
 /// Marker for [`AudioObject`] granting access to device-specific properties
 ///
 /// Obtain device objects from [`AudioObject::<System>::devices`] or
 /// [`AudioObject::<System>::devices_with_scope`]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Device;
 
 /// Marker for [`AudioObject`] granting access to stream-specific properties
 ///
 /// Obtain stream objects from [`AudioObject::<Device>::streams`] or
 /// [`AudioObject::<Device>::streams_with_scope`]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Stream;
 
 /// Marker for [`AudioObject`] granting access to process properties
 ///
 /// Every process that has used CoreAudio has a process object (macOS 14.2+)
 /// Obtain them from [`AudioObject::<System>::processes`]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Process;
 
 /// Marker for [`AudioObject`] granting access to process tap properties
 ///
 /// A tap captures the audio a set of processes output (macOS 14.2+)
 /// Create one with `ProcessTap` (the `process-tap` feature)
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tap;
+
+/// Marker for [`AudioObject`] granting access to the properties of a tap inside
+/// an aggregate device
+///
+/// Obtain their IDs from [`AGGREGATE_SUB_TAP_LIST`](crate::AGGREGATE_SUB_TAP_LIST)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubTap;
 
 /// A CoreAudio HAL object identified by an `AudioObjectID`
 ///
 /// The type parameter `T` is one of [`System`], [`Device`], [`Stream`],
-/// [`Process`], [`Tap`], [`Plugin`], [`Box`], [`Clock`], or [`Unit`]
+/// [`Process`], [`Tap`], [`SubTap`], [`Plugin`], [`AudioBox`], [`Clock`], or
+/// [`Control`]
 /// and determines which `impl` blocks, and therefore which methods
 /// and properties, are available on this value
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AudioObject<T: Object> {
     /// Raw CoreAudio object identifier
     id: AudioObjectID,
@@ -106,38 +155,7 @@ impl Default for AudioObject<System> {
     }
 }
 
-impl From<u32> for AudioObject<Device> {
-    /// Wraps a raw `AudioObjectID` as a device object
-    fn from(value: u32) -> Self {
-        Self {
-            id: value,
-            _marker: PhantomData,
-        }
-    }
-}
-
-impl From<u32> for AudioObject<Stream> {
-    /// Wraps a raw `AudioObjectID` as a stream object
-    fn from(value: u32) -> Self {
-        Self {
-            id: value,
-            _marker: PhantomData,
-        }
-    }
-}
-
-impl From<u32> for AudioObject<Process> {
-    /// Wraps a raw `AudioObjectID` as a process object
-    fn from(value: u32) -> Self {
-        Self {
-            id: value,
-            _marker: PhantomData,
-        }
-    }
-}
-
-impl From<u32> for AudioObject<Tap> {
-    /// Wraps a raw `AudioObjectID` as a tap object
+impl<C: Object> From<u32> for AudioObject<C> {
     fn from(value: u32) -> Self {
         Self {
             id: value,
@@ -153,12 +171,16 @@ impl<C: Object> AudioObject<C> {
     }
 
     /// Reads a property value scoped to `C` compatible AudioObjects
+    ///
+    /// The property constant must be [`ReadOnly`](crate::property::ReadOnly) or
+    /// [`ReadWrite`]
     pub fn get_property<V, D, A, L, E>(
         &self,
         property: Property<V, D, A, L, E>,
     ) -> Result<V, CoreAudioError>
     where
         D: ObjectCompatibleWith<C>,
+        A: Readable,
         E: HasAllData,
     {
         get_property_internal(self.id, property)
@@ -317,7 +339,8 @@ impl<C: Object> AudioObject<C> {
 
     /// Writes a property value scoped to `C` compatible AudioObjects
     ///
-    /// The property constant must be [`ReadWrite`]
+    /// The property constant must be [`ReadWrite`] or
+    /// [`WriteOnly`](crate::property::WriteOnly)
     pub fn set_property<V, D, A, L, E>(
         &self,
         property: Property<V, D, A, L, E>,
@@ -334,7 +357,9 @@ impl<C: Object> AudioObject<C> {
     /// Registers a listener for a property scoped to `C` compatible AudioObjects
     ///
     /// The property constant must be
-    /// [`Listenable`](crate::property::Listenable)
+    /// [`Listenable`](crate::property::Listenable), and can't be
+    /// [`WriteOnly`](crate::property::WriteOnly): use
+    /// [`add_stateless_listener`](Self::add_stateless_listener) for those
     ///
     /// Drop the returned [`PropertyListener`] to
     /// unregister
@@ -343,7 +368,9 @@ impl<C: Object> AudioObject<C> {
         property: Property<V, D, A, L, E>,
     ) -> Result<PropertyListener<V, D, A>, CoreAudioError>
     where
+        V: Send + 'static,
         D: ObjectCompatibleWith<C>,
+        A: Readable,
         L: CanListen,
         E: HasAllData,
     {
@@ -352,8 +379,9 @@ impl<C: Object> AudioObject<C> {
 
     /// Registers a listener that only reports that a property changed
     ///
-    /// Works like [`add_listener`](Self::add_listener), and the same property
-    /// rules apply, but it never reads the new value
+    /// Works like [`add_listener`](Self::add_listener), but it never reads the
+    /// new value, so it also works on
+    /// [`WriteOnly`](crate::property::WriteOnly) properties
     ///
     /// This is useful for cases where you need to know something changed,
     /// don't care what it changed to, and don't want the overhead of another
@@ -388,7 +416,9 @@ impl<C: Object> AudioObject<C> {
         sink: S,
     ) -> Result<CallbackListener<V, D, A>, CoreAudioError>
     where
+        V: 'static,
         D: ObjectCompatibleWith<C>,
+        A: Readable,
         L: CanListen,
         E: HasAllData,
         S: Fn(Result<V, CoreAudioError>) + Send + Sync + 'static,
@@ -481,7 +511,10 @@ impl<C: Object> AudioObject<C> {
     pub unsafe fn force_add_listener<V, D, A, L, E>(
         &self,
         property: Property<V, D, A, L, E>,
-    ) -> Result<PropertyListener<V, D, A>, CoreAudioError> {
+    ) -> Result<PropertyListener<V, D, A>, CoreAudioError>
+    where
+        V: Send + 'static,
+    {
         PropertyListener::try_new(self.id, property.size, property.address, property.read)
     }
 
@@ -498,6 +531,7 @@ impl<C: Object> AudioObject<C> {
         sink: S,
     ) -> Result<CallbackListener<V, D, A>, CoreAudioError>
     where
+        V: 'static,
         S: Fn(Result<V, CoreAudioError>) + Send + Sync + 'static,
     {
         CallbackListener::try_new(
@@ -528,8 +562,8 @@ impl AudioObject<System> {
         &self,
         scope: Scope,
     ) -> Result<Vec<AudioObject<Device>>, CoreAudioError> {
-        // Devices have no global streams
-        if scope == Scope::Global {
+        // Streams only go in or out
+        if !matches!(scope, Scope::Input | Scope::Output) {
             return Err(CoreAudioError::from_error_kind(ErrorKind::BadScope));
         }
 
@@ -555,12 +589,37 @@ impl AudioObject<System> {
             .collect())
     }
 
+    /// Returns every audio box the HAL knows
+    ///
+    /// The devices in a box only appear once it's acquired: see
+    /// [`BOX_ACQUIRED`](crate::BOX_ACQUIRED)
+    pub fn boxes(&self) -> Result<Vec<AudioObject<AudioBox>>, CoreAudioError> {
+        self.get_property(SYSTEM_BOX_LIST).map(objects)
+    }
+
+    /// Returns every clock device the HAL knows
+    pub fn clocks(&self) -> Result<Vec<AudioObject<Clock>>, CoreAudioError> {
+        self.get_property(SYSTEM_CLOCK_DEVICE_LIST).map(objects)
+    }
+
+    /// Returns every plug-in the HAL has loaded
+    pub fn plugins(&self) -> Result<Vec<AudioObject<Plugin>>, CoreAudioError> {
+        self.get_property(SYSTEM_PLUGIN_LIST).map(objects)
+    }
+
+    /// Returns the plug-ins that are transport managers, which make end point
+    /// devices
+    pub fn transport_managers(&self) -> Result<Vec<AudioObject<Plugin>>, CoreAudioError> {
+        self.get_property(SYSTEM_TRANSPORT_MANAGER_LIST)
+            .map(objects)
+    }
+
     /// Returns the device currently selected as the system default for `scope`
     pub fn current_device(&self, scope: Scope) -> Result<AudioObject<Device>, CoreAudioError> {
         let id = match scope {
             Scope::Input => self.get_property(SYSTEM_DEFAULT_INPUT)?,
             Scope::Output => self.get_property(SYSTEM_DEFAULT_OUTPUT)?,
-            Scope::Global => {
+            Scope::Global | Scope::PlayThrough => {
                 return Err(CoreAudioError::from_error_kind(ErrorKind::BadScope));
             }
         };
@@ -595,7 +654,7 @@ impl AudioObject<Device> {
         let streams = match scope {
             Scope::Input => self.get_property(DEVICE_INPUT_STREAMS)?,
             Scope::Output => self.get_property(DEVICE_OUTPUT_STREAMS)?,
-            Scope::Global => {
+            Scope::Global | Scope::PlayThrough => {
                 return Err(CoreAudioError::from_error_kind(ErrorKind::BadScope));
             }
         };
@@ -604,6 +663,15 @@ impl AudioObject<Device> {
             .iter()
             .map(|stream| AudioObject::<Stream>::from(*stream))
             .collect())
+    }
+
+    /// Returns every control on this device, such as its volumes and mutes
+    ///
+    /// [`CONTROL_SCOPE`](crate::CONTROL_SCOPE) and
+    /// [`CONTROL_ELEMENT`](crate::CONTROL_ELEMENT) say which part of the device
+    /// a control belongs to
+    pub fn controls(&self) -> Result<Vec<AudioObject<Control>>, CoreAudioError> {
+        self.get_property(DEVICE_CONTROL_LIST).map(objects)
     }
 
     /// Registers an audio render callback on this device and returns the
@@ -616,11 +684,50 @@ impl AudioObject<Device> {
         F: FnMut(&mut [AudioBuffer]) + Send + 'static,
     {
         // An IO proc reads or writes one side of the device
-        if scope == Scope::Global {
+        if !matches!(scope, Scope::Input | Scope::Output) {
             return Err(CoreAudioError::from_error_kind(ErrorKind::BadScope));
         }
 
         IOProc::try_new(self, scope, callback)
+    }
+}
+
+// ---- Implementation on `AudioObject<Clock>` --------------------------
+impl AudioObject<Clock> {
+    /// Returns every control on this clock device
+    pub fn controls(&self) -> Result<Vec<AudioObject<Control>>, CoreAudioError> {
+        self.get_property(CLOCK_CONTROL_LIST).map(objects)
+    }
+}
+
+// ---- Implementation on `AudioObject<AudioBox>` --------------------------
+impl AudioObject<AudioBox> {
+    /// Returns the devices that came from this box
+    pub fn devices(&self) -> Result<Vec<AudioObject<Device>>, CoreAudioError> {
+        self.get_property(BOX_DEVICE_LIST).map(objects)
+    }
+
+    /// Returns the clock devices that came from this box
+    pub fn clocks(&self) -> Result<Vec<AudioObject<Clock>>, CoreAudioError> {
+        self.get_property(BOX_CLOCK_DEVICE_LIST).map(objects)
+    }
+}
+
+// ---- Implementation on `AudioObject<Plugin>` --------------------------
+impl AudioObject<Plugin> {
+    /// Returns the devices this plug-in provides
+    pub fn devices(&self) -> Result<Vec<AudioObject<Device>>, CoreAudioError> {
+        self.get_property(PLUGIN_DEVICE_LIST).map(objects)
+    }
+
+    /// Returns the boxes this plug-in provides
+    pub fn boxes(&self) -> Result<Vec<AudioObject<AudioBox>>, CoreAudioError> {
+        self.get_property(PLUGIN_BOX_LIST).map(objects)
+    }
+
+    /// Returns the clock devices this plug-in provides
+    pub fn clocks(&self) -> Result<Vec<AudioObject<Clock>>, CoreAudioError> {
+        self.get_property(PLUGIN_CLOCK_DEVICE_LIST).map(objects)
     }
 }
 
@@ -634,6 +741,11 @@ impl AudioObject<Process> {}
 impl AudioObject<Tap> {}
 
 // ---- Functions -----------
+
+/// Wraps the IDs CoreAudio returned as objects of one kind
+fn objects<C: Object>(ids: Vec<AudioObjectID>) -> Vec<AudioObject<C>> {
+    ids.into_iter().map(AudioObject::from).collect()
+}
 
 /// Reads a property from the object identified by `id`
 ///

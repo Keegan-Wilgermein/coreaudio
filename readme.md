@@ -2,14 +2,14 @@
 
 A safe, idiomatic Rust wrapper around the macOS CoreAudio Hardware Abstraction Layer (HAL).
 
-This crate provides typed access to audio devices, streams, and system-level audio objects, with compile-time guarantees around property access permissions and listener support.
+This crate provides typed access to audio devices, streams, system-level audio objects and Audio Units, with compile-time guarantees around property access permissions and listener support.
 
 ## Features
 
 - **Type-safe object model**<br>
-`AudioObject<System>`, `AudioObject<Device>`, `AudioObject<Stream>`, `AudioObject<Process>` and `AudioObject<Tap>` expose only the operations valid for each object type.
+`AudioObject<System>`, `AudioObject<Device>`, `AudioObject<Stream>`, `AudioObject<Process>`, `AudioObject<Tap>`, `AudioObject<AudioBox>`, `AudioObject<Clock>`, `AudioObject<Plugin>` and `AudioObject<Control>` expose only the operations valid for each object type.
 - **Compile-time property safety**<br>
-Properties carry phantom types encoding their value type, owning object, read/write access, and listenability. Attempting to write a read-only property or listen to a non-listenable one is a compile error.
+Properties carry phantom types encoding their value type, owning object, access (`ReadOnly`, `ReadWrite` or `WriteOnly`), and listenability. Attempting to write a read-only property, read a write-only one, or listen to a non-listenable one is a compile error.
 - **Property builder methods**<br>
 Properties that require an element (channel) or qualifier data expose `.for_element(n)` and `.with_qualifier(value)` builder methods. Forgetting to call them is a compile error.
 - **Property listeners**<br>
@@ -22,6 +22,10 @@ Subscribe to property changes with `add_listener`, then poll with `latest()`, dr
 `force_set_property`, `force_add_listener`, `force_add_stateless_listener` and `force_add_listener_with` skip the property checks for devices that don't follow the usual conventions.
 - **IO Procs**<br>
 Register audio render callbacks on devices with `add_io_proc` and control playback with `play()` / `pause()`. Every buffer also carries the cycle's `Time` stamps, with the sample, host, word clock and SMPTE clocks each returned only if the device filled them in.
+- **Audio Units**<br>
+Find and run outputs, mixers, effects, instruments and players with `AudioUnit`. It has the same typed property methods and listeners as an `AudioObject`, and takes plain closures for render and MIDI callbacks.
+- **Workgroups**<br>
+Read a device's or unit's `OSWorkgroup` and `join` your own real-time threads to it.
 - **Aggregate devices**<br>
 Combine several devices into one with `DeviceAggregateDevice`, or (with the `process-tap` feature) wrap a tap in an aggregate with `AppTapAggregateDevice`. Both can be private to your process or public, and are destroyed when dropped.
 - **Processes and taps**<br>
@@ -38,7 +42,7 @@ Enums for audio format IDs (Linear PCM, AAC variants, ALAC, AC3, Opus, MP3, etc.
 ## Requirements
 
 - macOS (the crate is gated with `#[cfg(target_os = "macos")]`)
-- [`objc2-core-audio`](https://crates.io/crates/objc2-core-audio), [`objc2-core-audio-types`](https://crates.io/crates/objc2-core-audio-types) and [`objc2-audio-toolbox`](https://crates.io/crates/objc2-audio-toolbox) for raw FFI bindings
+- [`objc2-core-audio`](https://crates.io/crates/objc2-core-audio), [`objc2-core-audio-types`](https://crates.io/crates/objc2-core-audio-types) and [`objc2-audio-toolbox`](https://crates.io/crates/objc2-audio-toolbox) for raw FFI bindings, and [`block2`](https://crates.io/crates/block2) for the properties that take a block
 - [`core-foundation`](https://crates.io/crates/core-foundation) for `CFString` handling
 - macOS 14.2+ for process objects and taps. The optional `process-tap` feature adds [`objc2`](https://crates.io/crates/objc2) and [`objc2-foundation`](https://crates.io/crates/objc2-foundation) which won't compile on older versions of macOS.
 
@@ -409,12 +413,138 @@ let sample_rates = device.get_property(DEVICE_AVAILABLE_SAMPLE_RATES)?;
 println!("Valid sample rates: {:?}", sample_rates.valid_rates());
 ```
 
+### Looking up a value
+
+Some properties convert a value that you give them. Read them with `translate`. The ones that look up a name or an object take a `ValueTranslation`, which can be made from the input with `into()`. The result holds both the input and the output, and `output()` is `None` if CoreAudio didn't find anything.
+
+```rust
+use coreaudio::{
+    AudioObject, System, Scope, SYSTEM_DEVICE_FOR_UID,
+    DEVICE_OUTPUT_DATA_SOURCE, DEVICE_OUTPUT_DATA_SOURCE_NAME, MissingElement,
+};
+
+let system = AudioObject::<System>::default();
+let device = system.current_device(Scope::Output)?;
+
+// e.g. "MacBook Air Speakers". Virtual devices don't usually have data sources
+let source = device.get_property(DEVICE_OUTPUT_DATA_SOURCE.for_element(0))?;
+let name = device.translate(DEVICE_OUTPUT_DATA_SOURCE_NAME.for_element(0), source.into())?;
+println!("{:?}", name.output());
+
+// Find a device by its UID
+let found = system.translate(SYSTEM_DEVICE_FOR_UID, "BuiltInSpeakerDevice".to_string().into())?;
+println!("{:?}", found.output());
+```
+
+### Boxes, clocks, plug-ins and controls
+
+The system object lists every box, clock device, plug-in and transport manager. Boxes and plug-ins list their own devices and clocks, and devices and clocks list their controls.
+
+```rust
+use coreaudio::{AudioObject, System, Scope, PLUGIN_BUNDLE_ID, CONTROL_SCOPE};
+
+let system = AudioObject::<System>::default();
+
+for plugin in system.plugins()? {
+    // Not every plug-in lists its devices
+    let devices = plugin.devices().unwrap_or_default();
+    println!("{}: {} devices", plugin.get_property(PLUGIN_BUNDLE_ID)?, devices.len());
+}
+
+for control in system.current_device(Scope::Output)?.controls()? {
+    println!("{}: {:?}", control.id(), control.get_property(CONTROL_SCOPE)?);
+}
+```
+
+### Running an Audio Unit
+
+An `AudioUnit` is made from a `ComponentDescription`, or from an `AudioComponent` found with `AudioComponent::find`. Its properties are the constants made for `Unit`, and it's stopped and disposed of when it's dropped.
+
+```rust
+use coreaudio::{
+    AudioUnit, ComponentDescription, MissingElement, Time, UnitPreset, UnitRenderCallback,
+    UNIT_FACTORY_PRESETS, UNIT_INPUT_SET_RENDER_CALLBACK, UNIT_PRESENT_PRESET,
+};
+
+// Apple's AUMatrixReverb
+let mut reverb = AudioUnit::new(ComponentDescription::new(*b"aufx", *b"mrev", *b"appl"))?;
+
+for preset in reverb.get_property(UNIT_FACTORY_PRESETS)? {
+    println!("{}: {:?}", preset.number, preset.name);
+}
+reverb.set_property(UNIT_PRESENT_PRESET, UnitPreset { number: 3, name: None })?;
+
+// Provides the audio that goes into bus 0
+reverb.set_property(
+    UNIT_INPUT_SET_RENDER_CALLBACK.for_element(0),
+    UnitRenderCallback::new(|render| {
+        for buffer in 0..render.buffer_count() {
+            render.samples(buffer).fill(0.0);
+        }
+    }),
+)?;
+
+reverb.initialize()?;
+
+// Renders 512 frames from bus 0 without playing them
+let mut output = vec![Vec::new(); 2];
+reverb.render(0, Time::from_sample_time(0.0), 512, &mut output)?;
+```
+
+Output units, such as `ComponentDescription::HAL_OUTPUT`, play what they render once you call `start()`. Render callbacks run on the audio thread, so they shouldn't allocate, lock or block.
+
+A unit keeps whatever you give it, such as callbacks, files and buffers, alive for as long as CoreAudio may use it.
+
+### Scheduling files and buffers
+
+```rust
+use coreaudio::{
+    AudioFile, AudioUnit, ComponentDescription, ScheduledFileRegion, Time,
+    FILE_PLAYER_FILE_IDS, FILE_PLAYER_FILE_REGION, FILE_PLAYER_PRIME,
+    SCHEDULED_PLAYER_START_TIME_STAMP,
+};
+
+let file = AudioFile::open("/System/Library/Sounds/Ping.aiff")?;
+let mut player = AudioUnit::new(ComponentDescription::new(*b"augn", *b"afpl", *b"appl"))?;
+player.initialize()?;
+
+player.set_property(FILE_PLAYER_FILE_IDS, vec![file.clone()])?;
+let frames = file.frames()? as u32;
+player.set_property(FILE_PLAYER_FILE_REGION, ScheduledFileRegion::new(file, frames))?;
+player.set_property(FILE_PLAYER_PRIME, 0)?;
+
+// Start with the next render
+player.set_property(SCHEDULED_PLAYER_START_TIME_STAMP, Time::from_sample_time(-1.0))?;
+
+let mut output = vec![Vec::new(); 2];
+player.render(0, Time::from_sample_time(0.0), 512, &mut output)?;
+```
+
+### Joining a device's workgroup
+
+If you render on threads of your own, join them to the device's workgroup so macOS schedules them with its audio thread. The thread leaves again when the closure returns.
+
+```rust
+use coreaudio::{AudioObject, System, Scope, DEVICE_IO_THREAD_OS_WORKGROUP};
+
+let system = AudioObject::<System>::default();
+let workgroup = system.current_device(Scope::Output)?.get_property(DEVICE_IO_THREAD_OS_WORKGROUP)?;
+
+std::thread::spawn(move || {
+    workgroup.join(|| {
+        // ... Render here
+    })
+});
+```
+
 ## Property reference
 
 Properties marked **element** require `.for_element(channel)` before use.  
 Properties marked **qualifier** require `.with_qualifier(value)` before use.  
 Properties marked **translate** convert a value you give them. Read them with `translate`, not `get_property`.  
 Properties marked **deprecated** are deprecated by CoreAudio, and may not work on newer devices.
+
+Properties whose access is **Write** can only be set. Use `add_stateless_listener` to listen to one that sends notifications.
 
 Device properties named `DEVICE_INPUT_*` or `DEVICE_OUTPUT_*` read the input or output side of the device, and `DEVICE_PLAY_THRU_*` read its play-through side. The rest are global, except `DEVICE_PROCESS_MUTE` and the `DEVICE_VOICE_ACTIVITY_DETECTION_*` properties, which are input scoped. Many devices only implement a control on one side, so if the global property fails, try the scoped one.
 
@@ -760,7 +890,7 @@ These are read from an `AudioObject<Device>`. The `AGGREGATE_*` properties only 
 |---|---|---|---|---|
 | `TAP_UID` | `String` | Read | No | — |
 | `TAP_FORMAT` | `StreamDescription` | Read | Yes | — |
-| `TAP_DESCRIPTION` | `TapDescription` | Read/Write | Yes | — |
+| `TAP_DESCRIPTION` | `TapDescription` | Read/Write | Yes | `process-tap` feature |
 
 ### Sub-device properties
 
@@ -869,6 +999,274 @@ For the IDs in `DEVICE_CONTROL_LIST` and `CLOCK_CONTROL_LIST`. Each control only
 | `STEREO_PAN_CONTROL_VALUE` | `f32` | Read/Write | Yes | — |
 | `STEREO_PAN_CONTROL_CHANNELS` | `ChannelPair` | Read | No | — |
 
+### Audio Unit properties
+
+Most units have some of these. `UNIT_INPUT_*` and `UNIT_OUTPUT_*` take the bus as their element.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `UNIT_CLASS_INFO` | `PropertyList` | Read/Write | Yes | — |
+| `UNIT_PART_CLASS_INFO` | `PropertyList` | Read/Write | Yes | element |
+| `UNIT_INPUT_MAKE_CONNECTION` | `UnitConnection` | Write | No | element |
+| `UNIT_INPUT_SAMPLE_RATE` | `f64` | Read/Write | Yes | element |
+| `UNIT_OUTPUT_SAMPLE_RATE` | `f64` | Read/Write | Yes | element |
+| `UNIT_PARAMETER_LIST` | `Vec<u32>` | Read | Yes | — |
+| `UNIT_INPUT_PARAMETER_LIST` | `Vec<u32>` | Read | Yes | element |
+| `UNIT_OUTPUT_PARAMETER_LIST` | `Vec<u32>` | Read | Yes | element |
+| `UNIT_PARAMETER_INFO` | `UnitParameterInfo` | Read | Yes | element |
+| `UNIT_INPUT_PARAMETER_INFO` | `UnitParameterInfo` | Read | Yes | element |
+| `UNIT_OUTPUT_PARAMETER_INFO` | `UnitParameterInfo` | Read | Yes | element |
+| `UNIT_FAST_DISPATCH` | `UnitFunctionPointer` | Read | No | element |
+| `UNIT_CPU_LOAD` | `f64` | Read | No | — |
+| `UNIT_INPUT_STREAM_FORMAT` | `StreamDescription` | Read/Write | Yes | element |
+| `UNIT_OUTPUT_STREAM_FORMAT` | `StreamDescription` | Read/Write | Yes | element |
+| `UNIT_ELEMENT_COUNT` | `u32` | Read/Write | Yes | — |
+| `UNIT_INPUT_ELEMENT_COUNT` | `u32` | Read/Write | Yes | — |
+| `UNIT_OUTPUT_ELEMENT_COUNT` | `u32` | Read/Write | Yes | — |
+| `UNIT_LATENCY` | `f64` | Read | Yes | — |
+| `UNIT_SUPPORTED_NUM_CHANNELS` | `Vec<ChannelSupport>` | Read | Yes | — |
+| `UNIT_MAXIMUM_FRAMES_PER_SLICE` | `u32` | Read/Write | Yes | — |
+| `UNIT_SET_EXTERNAL_BUFFER` | `UnitExternalBuffer` | Write | No | — |
+| `UNIT_PARAMETER_VALUE_STRINGS` | `Vec<String>` | Read | Yes | element |
+| `UNIT_INPUT_PARAMETER_VALUE_STRINGS` | `Vec<String>` | Read | Yes | element |
+| `UNIT_OUTPUT_PARAMETER_VALUE_STRINGS` | `Vec<String>` | Read | Yes | element |
+| `UNIT_UI_COMPONENT_LIST` | `Vec<ComponentDescription>` | Read | No | — |
+| `UNIT_INPUT_UI_COMPONENT_LIST` | `Vec<ComponentDescription>` | Read | No | element |
+| `UNIT_OUTPUT_UI_COMPONENT_LIST` | `Vec<ComponentDescription>` | Read | No | element |
+| `UNIT_INPUT_AUDIO_CHANNEL_LAYOUT` | `ChannelLayout` | Read/Write | Yes | element |
+| `UNIT_OUTPUT_AUDIO_CHANNEL_LAYOUT` | `ChannelLayout` | Read/Write | Yes | element |
+| `UNIT_TAIL_TIME` | `f64` | Read | Yes | — |
+| `UNIT_BYPASS_EFFECT` | `bool` | Read/Write | Yes | — |
+| `UNIT_LAST_RENDER_ERROR` | `i32` | Read | Yes | — |
+| `UNIT_INPUT_SET_RENDER_CALLBACK` | `UnitRenderCallback` | Write | No | element |
+| `UNIT_FACTORY_PRESETS` | `Vec<UnitPreset>` | Read | Yes | — |
+| `UNIT_CONTEXT_NAME` | `String` | Read/Write | Yes | — |
+| `UNIT_RENDER_QUALITY` | `u32` | Read/Write | Yes | — |
+| `UNIT_HOST_CALLBACKS` | `UnitHostCallbacks` | Write | No | — |
+| `UNIT_IN_PLACE_PROCESSING` | `bool` | Read/Write | Yes | — |
+| `UNIT_ELEMENT_NAME` | `String` | Read/Write | Yes | — |
+| `UNIT_INPUT_ELEMENT_NAME` | `String` | Read/Write | Yes | element |
+| `UNIT_OUTPUT_ELEMENT_NAME` | `String` | Read/Write | Yes | element |
+| `UNIT_COCOA_UI` | `CocoaViewInfo` | Read | Yes | — |
+| `UNIT_INPUT_SUPPORTED_CHANNEL_LAYOUT_TAGS` | `Vec<ChannelLayoutTag>` | Read | Yes | element |
+| `UNIT_OUTPUT_SUPPORTED_CHANNEL_LAYOUT_TAGS` | `Vec<ChannelLayoutTag>` | Read | Yes | element |
+| `UNIT_PARAMETER_ID_NAME` | `UnitParameterName` | Read | No | translate |
+| `UNIT_INPUT_PARAMETER_ID_NAME` | `UnitParameterName` | Read | No | element, translate |
+| `UNIT_OUTPUT_PARAMETER_ID_NAME` | `UnitParameterName` | Read | No | element, translate |
+| `UNIT_PARAMETER_CLUMP_NAME` | `UnitParameterName` | Read | No | translate |
+| `UNIT_INPUT_PARAMETER_CLUMP_NAME` | `UnitParameterName` | Read | No | element, translate |
+| `UNIT_OUTPUT_PARAMETER_CLUMP_NAME` | `UnitParameterName` | Read | No | element, translate |
+| `UNIT_PRESENT_PRESET` | `UnitPreset` | Read/Write | Yes | — |
+| `UNIT_PART_PRESENT_PRESET` | `UnitPreset` | Read/Write | Yes | element |
+| `UNIT_OFFLINE_RENDER` | `bool` | Read/Write | Yes | — |
+| `UNIT_PARAMETER_STRING_FROM_VALUE` | `UnitParameterString` | Read | No | translate |
+| `UNIT_INPUT_PARAMETER_STRING_FROM_VALUE` | `UnitParameterString` | Read | No | element, translate |
+| `UNIT_OUTPUT_PARAMETER_STRING_FROM_VALUE` | `UnitParameterString` | Read | No | element, translate |
+| `UNIT_PARAMETER_VALUE_FROM_STRING` | `UnitParameterValue` | Read | No | translate |
+| `UNIT_INPUT_PARAMETER_VALUE_FROM_STRING` | `UnitParameterValue` | Read | No | element, translate |
+| `UNIT_OUTPUT_PARAMETER_VALUE_FROM_STRING` | `UnitParameterValue` | Read | No | element, translate |
+| `UNIT_ICON_LOCATION` | `PathBuf` | Read | No | — |
+| `UNIT_INPUT_PRESENTATION_LATENCY` | `f64` | Write | No | element |
+| `UNIT_OUTPUT_PRESENTATION_LATENCY` | `f64` | Write | No | element |
+| `UNIT_DEPENDENT_PARAMETERS` | `Vec<DependentParameter>` | Read | Yes | — |
+| `UNIT_INPUT_DEPENDENT_PARAMETERS` | `Vec<DependentParameter>` | Read | Yes | element |
+| `UNIT_OUTPUT_DEPENDENT_PARAMETERS` | `Vec<DependentParameter>` | Read | Yes | element |
+| `UNIT_HOST_IDENTIFIER` | `UnitHostIdentifier` | Write | No | — |
+| `UNIT_MIDI_OUTPUT_CALLBACK_INFO` | `Vec<String>` | Read | Yes | — |
+| `UNIT_MIDI_OUTPUT_CALLBACK` | `MIDIOutputCallback` | Write | No | — |
+| `UNIT_INPUT_SAMPLES_IN_OUTPUT` | `InputSamplesInOutputCallback` | Write | No | — |
+| `UNIT_CLASS_INFO_FROM_DOCUMENT` | `PropertyList` | Read/Write | Yes | — |
+| `UNIT_INPUT_SHOULD_ALLOCATE_BUFFER` | `bool` | Read/Write | Yes | element |
+| `UNIT_OUTPUT_SHOULD_ALLOCATE_BUFFER` | `bool` | Read/Write | Yes | element |
+| `UNIT_FREQUENCY_RESPONSE` | `Vec<FrequencyResponseBin>` | Read | Yes | translate |
+| `UNIT_INPUT_FREQUENCY_RESPONSE` | `Vec<FrequencyResponseBin>` | Read | Yes | element, translate |
+| `UNIT_OUTPUT_FREQUENCY_RESPONSE` | `Vec<FrequencyResponseBin>` | Read | Yes | element, translate |
+| `UNIT_PARAMETER_HISTORY_INFO` | `UnitParameterHistory` | Read | No | — |
+| `UNIT_NICK_NAME` | `String` | Read/Write | Yes | — |
+| `UNIT_REQUEST_VIEW_CONTROLLER` | `ViewControllerRequest` | Write | No | — |
+| `UNIT_PARAMETERS_FOR_OVERVIEW` | `Vec<UnitParameter>` | Read | No | — |
+| `UNIT_SUPPORTS_MPE` | `bool` | Read | No | — |
+| `UNIT_RENDER_CONTEXT_OBSERVER` | `RenderContextObserver` | Read | No | — |
+| `UNIT_LAST_RENDER_SAMPLE_TIME` | `f64` | Read | No | — |
+| `UNIT_LOADED_OUT_OF_PROCESS` | `bool` | Read | No | — |
+| `UNIT_MIDI_OUTPUT_EVENT_LIST_CALLBACK` | `MIDIEventListCallback` | Write | No | — |
+| `UNIT_MIDI_PROTOCOL` | `MIDIProtocol` | Read | Yes | — |
+| `UNIT_HOST_MIDI_PROTOCOL` | `MIDIProtocol` | Write | No | — |
+| `UNIT_MIDI_OUTPUT_BUFFER_SIZE_HINT` | `u32` | Read/Write | Yes | — |
+| `UNIT_REMOTE_CONTROL_EVENT_LISTENER` | `RemoteControlEventListener` | Write | No | — |
+| `UNIT_IS_INTER_APP_CONNECTED` | `bool` | Read | Yes | — |
+| `UNIT_PEER_URL` | `String` | Read | No | — |
+
+### Audio Unit MIDI properties
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `UNIT_ALL_PARAMETER_MIDI_MAPPINGS` | `Vec<ParameterMIDIMapping>` | Read/Write | Yes | — |
+| `UNIT_INPUT_ALL_PARAMETER_MIDI_MAPPINGS` | `Vec<ParameterMIDIMapping>` | Read/Write | Yes | element |
+| `UNIT_OUTPUT_ALL_PARAMETER_MIDI_MAPPINGS` | `Vec<ParameterMIDIMapping>` | Read/Write | Yes | element |
+| `UNIT_ADD_PARAMETER_MIDI_MAPPING` | `Vec<ParameterMIDIMapping>` | Write | No | — |
+| `UNIT_INPUT_ADD_PARAMETER_MIDI_MAPPING` | `Vec<ParameterMIDIMapping>` | Write | No | element |
+| `UNIT_OUTPUT_ADD_PARAMETER_MIDI_MAPPING` | `Vec<ParameterMIDIMapping>` | Write | No | element |
+| `UNIT_REMOVE_PARAMETER_MIDI_MAPPING` | `Vec<ParameterMIDIMapping>` | Write | No | — |
+| `UNIT_INPUT_REMOVE_PARAMETER_MIDI_MAPPING` | `Vec<ParameterMIDIMapping>` | Write | No | element |
+| `UNIT_OUTPUT_REMOVE_PARAMETER_MIDI_MAPPING` | `Vec<ParameterMIDIMapping>` | Write | No | element |
+| `UNIT_HOT_MAP_PARAMETER_MIDI_MAPPING` | `ParameterMIDIMapping` | Read/Write | Yes | — |
+| `UNIT_INPUT_HOT_MAP_PARAMETER_MIDI_MAPPING` | `ParameterMIDIMapping` | Read/Write | Yes | element |
+| `UNIT_OUTPUT_HOT_MAP_PARAMETER_MIDI_MAPPING` | `ParameterMIDIMapping` | Read/Write | Yes | element |
+
+### Music device properties
+
+For instruments, including `AUSampler` and `AUMIDISynth`.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `MUSIC_DEVICE_MIDI_XML_NAMES` | `PathBuf` | Read | Yes | — |
+| `MUSIC_DEVICE_PART_GROUP` | `u32` | Read/Write | Yes | element |
+| `MUSIC_DEVICE_DUAL_SCHEDULING_MODE` | `bool` | Write | No | — |
+| `MUSIC_DEVICE_SUPPORTS_START_STOP_NOTE` | `bool` | Read | No | — |
+| `MUSIC_DEVICE_INSTRUMENT_COUNT` | `u32` | Read | Yes | — |
+| `MUSIC_DEVICE_INSTRUMENT_NUMBER` | `u32` | Read | No | element |
+| `MUSIC_DEVICE_INSTRUMENT_NAME` | `String` | Read | No | element |
+| `MUSIC_DEVICE_BANK_NAME` | `String` | Read | Yes | — |
+| `MUSIC_DEVICE_SOUND_BANK_URL` | `PathBuf` | Read/Write | Yes | — |
+| `MUSIC_DEVICE_SOUND_BANK_DATA` | `Vec<u8>` | Read/Write | No | — |
+| `MUSIC_DEVICE_STREAM_FROM_DISK` | `bool` | Read/Write | Yes | — |
+| `MUSIC_DEVICE_SOUND_BANK_FS_REF` | `Vec<u8>` | Read/Write | Yes | — |
+| `MUSIC_DEVICE_GROUP_OUTPUT_BUS` | `u32` | Read/Write | Yes | element, deprecated |
+| `MUSIC_DEVICE_SOUND_BANK_FS_SPEC` | `Vec<u8>` | Read/Write | Yes | deprecated |
+| `MIDI_SYNTH_ENABLE_PRELOAD` | `bool` | Write | No | — |
+| `SAMPLER_LOAD_INSTRUMENT` | `SamplerInstrument` | Write | No | — |
+| `SAMPLER_LOAD_AUDIO_FILES` | `Vec<PathBuf>` | Write | No | — |
+| `SAMPLER_LOAD_PRESET_FROM_BANK` | `SamplerBankPreset` | Write | No | deprecated |
+
+### Offline, panner and migration properties
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `OFFLINE_UNIT_INPUT_SIZE` | `u64` | Read/Write | Yes | — |
+| `OFFLINE_UNIT_OUTPUT_SIZE` | `u64` | Read | Yes | — |
+| `OFFLINE_UNIT_START_OFFSET` | `u64` | Read/Write | Yes | — |
+| `OFFLINE_UNIT_PREFLIGHT_REQUIREMENTS` | `OfflinePreflight` | Read | Yes | — |
+| `OFFLINE_UNIT_PREFLIGHT_NAME` | `String` | Read | Yes | — |
+| `PANNER_DISTANCE_ATTENUATION_DATA` | `Vec<DistanceAttenuation>` | Read | No | deprecated |
+| `MIGRATE_FROM_PLUGIN` | `Vec<OtherPluginDescription>` | Read | No | — |
+| `MIGRATE_OLD_AUTOMATION` | `ParameterValueTranslation` | Read | No | translate |
+
+### Output and converter unit properties
+
+`OUTPUT_UNIT_*` are for units that play to or record from a device.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `CONVERTER_SAMPLE_RATE_CONVERTER_COMPLEXITY` | `SampleRateConverterComplexity` | Read/Write | Yes | — |
+| `OUTPUT_UNIT_CURRENT_DEVICE` | `u32` | Read/Write | Yes | — |
+| `OUTPUT_UNIT_IS_RUNNING` | `bool` | Read | Yes | — |
+| `OUTPUT_UNIT_INPUT_CHANNEL_MAP` | `Vec<i32>` | Read/Write | Yes | element |
+| `OUTPUT_UNIT_OUTPUT_CHANNEL_MAP` | `Vec<i32>` | Read/Write | Yes | element |
+| `OUTPUT_UNIT_INPUT_ENABLE_IO` | `bool` | Read/Write | Yes | — |
+| `OUTPUT_UNIT_OUTPUT_ENABLE_IO` | `bool` | Read/Write | Yes | — |
+| `OUTPUT_UNIT_INPUT_HAS_IO` | `bool` | Read | Yes | — |
+| `OUTPUT_UNIT_OUTPUT_HAS_IO` | `bool` | Read | Yes | — |
+| `OUTPUT_UNIT_START_TIME` | `UnitStartTime` | Write | No | — |
+| `OUTPUT_UNIT_SET_INPUT_CALLBACK` | `UnitRenderCallback` | Write | No | — |
+| `OUTPUT_UNIT_START_TIMESTAMPS_AT_ZERO` | `bool` | Read/Write | Yes | — |
+| `OUTPUT_UNIT_OS_WORKGROUP` | `OSWorkgroup` | Read | Yes | — |
+| `OUTPUT_UNIT_MIDI_CALLBACKS` | `MIDICallbacks` | Write | No | — |
+| `OUTPUT_UNIT_HOST_RECEIVES_REMOTE_CONTROL_EVENTS` | `bool` | Read | Yes | — |
+| `OUTPUT_UNIT_REMOTE_CONTROL_TO_HOST` | `RemoteControlEvent` | Write | No | — |
+| `OUTPUT_UNIT_HOST_TRANSPORT_STATE` | `u32` | Read | Yes | — |
+| `OUTPUT_UNIT_NODE_COMPONENT_DESCRIPTION` | `ComponentDescription` | Read | No | — |
+
+### Voice processing unit properties
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `VOICE_UNIT_BYPASS` | `bool` | Read/Write | Yes | — |
+| `VOICE_UNIT_ENABLE_AGC` | `bool` | Read/Write | Yes | — |
+| `VOICE_UNIT_MUTE_OUTPUT` | `bool` | Read/Write | Yes | — |
+| `VOICE_UNIT_MUTED_SPEECH_ACTIVITY_LISTENER` | `MutedSpeechActivityListener` | Write | No | — |
+| `VOICE_UNIT_OTHER_AUDIO_DUCKING` | `DuckingConfiguration` | Read/Write | Yes | — |
+| `VOICE_UNIT_QUALITY` | `u32` | Read/Write | Yes | deprecated |
+
+### EQ and mixer unit properties
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `EQ_UNIT_NUMBER_OF_BANDS` | `u32` | Read/Write | Yes | — |
+| `EQ_UNIT_MAX_NUMBER_OF_BANDS` | `u32` | Read | No | — |
+| `EQ_UNIT_BIQUAD_COEFFICIENTS` | `Vec<f64>` | Read | No | — |
+| `MIXER_UNIT_METERING_MODE` | `bool` | Read/Write | Yes | — |
+| `MIXER_UNIT_INPUT_METERING_MODE` | `bool` | Read/Write | Yes | element |
+| `MIXER_UNIT_OUTPUT_METERING_MODE` | `bool` | Read/Write | Yes | element |
+| `MIXER_UNIT_MATRIX_LEVELS` | `Vec<f32>` | Read/Write | No | — |
+| `MIXER_UNIT_INPUT_MATRIX_LEVELS` | `Vec<f32>` | Read/Write | No | element |
+| `MIXER_UNIT_MATRIX_DIMENSIONS` | `MatrixDimensions` | Read | Yes | — |
+| `MIXER_UNIT_METER_CLIPPING` | `MeterClipping` | Read | No | — |
+| `MIXER_UNIT_INPUT_ANCHOR_TIME_STAMP` | `Time` | Read/Write | No | element |
+
+### Spatial mixer and audio mix unit properties
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `SPATIAL_MIXER_REVERB_ROOM_TYPE` | `ReverbRoomType` | Read/Write | Yes | — |
+| `SPATIAL_MIXER_USES_INTERNAL_REVERB` | `bool` | Read/Write | Yes | — |
+| `SPATIAL_MIXER_INPUT_SPATIALIZATION_ALGORITHM` | `SpatializationAlgorithm` | Read/Write | Yes | element |
+| `SPATIAL_MIXER_INPUT_RENDERING_FLAGS` | `SpatialMixerRenderingFlags` | Read/Write | Yes | element |
+| `SPATIAL_MIXER_INPUT_SOURCE_MODE` | `SpatialMixerSourceMode` | Read/Write | Yes | element |
+| `SPATIAL_MIXER_INPUT_DISTANCE_PARAMS` | `MixerDistanceParams` | Read/Write | Yes | element |
+| `SPATIAL_MIXER_INPUT_ATTENUATION_CURVE` | `AttenuationCurve` | Read/Write | Yes | element |
+| `SPATIAL_MIXER_OUTPUT_TYPE` | `SpatialMixerOutputType` | Read/Write | Yes | — |
+| `SPATIAL_MIXER_INPUT_POINT_SOURCE_IN_HEAD_MODE` | `PointSourceInHeadMode` | Read/Write | Yes | element |
+| `SPATIAL_MIXER_ENABLE_HEAD_TRACKING` | `bool` | Read/Write | Yes | — |
+| `SPATIAL_MIXER_PERSONALIZED_HRTF_MODE` | `PersonalizedHRTFMode` | Read/Write | Yes | — |
+| `SPATIAL_MIXER_IS_USING_PERSONALIZED_HRTF` | `bool` | Read | Yes | — |
+| `AUDIO_MIX_SPATIAL_METADATA` | `Vec<u8>` | Read/Write | Yes | — |
+| `AUDIO_MIX_ENABLE_SPATIALIZATION` | `bool` | Read/Write | Yes | — |
+| `MIXER_3D_INPUT_DOPPLER_SHIFT` | `bool` | Write | Yes | element, deprecated |
+| `MIXER_3D_INPUT_DISTANCE_ATTENUATION` | `Vec<u8>` | Read/Write | Yes | element, deprecated |
+| `MIXER_3D_REVERB_PRESET` | `Vec<u8>` | Read/Write | Yes | deprecated |
+| `MIXER_3D_PANNER_MODE` | `u32` | Read/Write | Yes | deprecated |
+| `MIXER_3D_OUTPUT_SPEAKER_CONFIGURATION` | `SpeakerConfiguration` | Read/Write | Yes | element, deprecated |
+
+### Player and deferred renderer unit properties
+
+`FILE_PLAYER_*` work on the file player, which also has the `SCHEDULED_PLAYER_*` ones.
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `SCHEDULED_PLAYER_SCHEDULE_SLICE` | `ScheduledAudioSlice` | Write | No | — |
+| `SCHEDULED_PLAYER_START_TIME_STAMP` | `Time` | Read/Write | Yes | — |
+| `SCHEDULED_PLAYER_CURRENT_PLAY_TIME` | `Time` | Read | No | — |
+| `FILE_PLAYER_FILE_IDS` | `Vec<AudioFile>` | Write | No | — |
+| `FILE_PLAYER_FILE_REGION` | `ScheduledFileRegion` | Write | No | — |
+| `FILE_PLAYER_PRIME` | `u32` | Write | No | — |
+| `FILE_PLAYER_BUFFER_SIZE_FRAMES` | `u32` | Read/Write | No | — |
+| `FILE_PLAYER_NUMBER_BUFFERS` | `u32` | Read/Write | No | — |
+| `DEFERRED_RENDERER_PULL_SIZE` | `u32` | Read/Write | Yes | — |
+| `DEFERRED_RENDERER_EXTRA_LATENCY` | `u32` | Read/Write | Yes | — |
+| `DEFERRED_RENDERER_WAIT_FRAMES` | `u32` | Read/Write | Yes | — |
+
+### Network unit properties
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `NET_RECEIVE_HOSTNAME` | `String` | Read/Write | Yes | — |
+| `NET_RECEIVE_PASSWORD` | `String` | Read/Write | Yes | — |
+| `NET_SEND_PORT_NUMBER` | `u32` | Read/Write | Yes | — |
+| `NET_SEND_TRANSMISSION_FORMAT` | `StreamDescription` | Read/Write | Yes | — |
+| `NET_SEND_TRANSMISSION_FORMAT_INDEX` | `NetSendFormat` | Read/Write | Yes | — |
+| `NET_SEND_SERVICE_NAME` | `String` | Read/Write | Yes | — |
+| `NET_SEND_DISCONNECT` | `bool` | Read/Write | Yes | — |
+| `NET_SEND_PASSWORD` | `String` | Read/Write | Yes | — |
+
+### Deprecated Audio Unit properties
+
+| Constant | Type | Access | Listenable | Extra |
+|---|---|---|---|---|
+| `UNIT_SRC_ALGORITHM` | `u32` | Read/Write | Yes | deprecated |
+| `UNIT_MIDI_CONTROL_MAPPING` | `Vec<MIDIControlMapping>` | Read | Yes | deprecated |
+| `UNIT_CURRENT_PRESET` | `UnitPreset` | Read/Write | Yes | deprecated |
+
 ## Error handling
 
 All fallible operations return `Result<T, CoreAudioError>`. The error type wraps a typed `ErrorKind` enum and the raw `OSStatus` code. You can match on the kind or inspect the four-character code string:
@@ -892,7 +1290,6 @@ The `FormatId` enum covers Linear PCM, AAC (Standard, HE, HEv2, LD, ELD, ELDv2, 
 
 ## Roadmap
 
-- Dedicated `AudioObject<Clock>`, `AudioObject<Box>`, `AudioObject<Unit>`, and `AudioObject<Plugin>` with unique methods
 - Optional `usbmuxd` feature for enabling and disabling connected devices that communicate over usbmuxd
 - Add new wrappers and 'multi-properties' that combine multiple properties into one for things that shouldn't have to be seperate calls
 

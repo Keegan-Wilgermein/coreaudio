@@ -23,12 +23,17 @@
 // ---- Imports --------
 use crate::errors::OSStatus;
 use crate::{
-    Global, Property,
+    Global,
+    audio_unit::{AudioUnit, Finished, UnitInstance, read_unit_property},
     data_types::{CustomPropertyDataType, CustomValue, PropertySize},
     errors::{CoreAudioError, ErrorKind, OSStatusCheck},
     object::get_property_internal,
-    property::{Listenable, NoExtra, Qualifier, ReadWrite},
+    property::{KeepAlive, NoExtra, Property, Qualifier, ReadWrite, Silent},
     read::{read_bytes, read_custom},
+};
+use objc2_audio_toolbox::{
+    AudioComponentInstance, AudioUnitAddPropertyListener,
+    AudioUnitRemovePropertyListenerWithUserData,
 };
 use objc2_core_audio::{
     AudioObjectAddPropertyListener, AudioObjectID, AudioObjectPropertyAddress,
@@ -38,56 +43,204 @@ use std::ptr::NonNull;
 use std::{
     ffi::c_void,
     marker::PhantomData,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc, Weak,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     time::Duration,
 };
 
-// ---- Structs ------------
+// ---- Registration ------------
 
-/// Listener data that every listener shares
-struct Listener<D, A> {
-    /// `AudioObjectID` this listener is registered on
-    id: AudioObjectID,
-    /// Property address registered with CoreAudio
-    address: AudioObjectPropertyAddress,
-    _device: PhantomData<D>,
-    _access: PhantomData<A>,
+/// What a listener is registered on
+pub(crate) enum Target<'a> {
+    Object(AudioObjectID),
+    Unit(&'a AudioUnit),
 }
 
-impl<D, A> Listener<D, A> {
-    fn new(id: AudioObjectID, address: AudioObjectPropertyAddress) -> Self {
-        Self {
-            id,
-            address,
-            _device: PhantomData,
-            _access: PhantomData,
+impl From<AudioObjectID> for Target<'_> {
+    fn from(value: AudioObjectID) -> Self {
+        Self::Object(value)
+    }
+}
+
+impl<'a> From<&'a AudioUnit> for Target<'a> {
+    fn from(value: &'a AudioUnit) -> Self {
+        Self::Unit(value)
+    }
+}
+
+/// The property that changed, as a callback sees it
+#[derive(Clone, Copy)]
+struct Change {
+    source: Source,
+    address: AudioObjectPropertyAddress,
+}
+
+/// What the property that changed belongs to
+#[derive(Clone, Copy)]
+enum Source {
+    Object(AudioObjectID),
+    Unit(AudioComponentInstance),
+}
+
+impl Change {
+    /// Reads the property's new value
+    fn read<T>(
+        self,
+        size: PropertySize,
+        read: fn(&[u8]) -> Result<T, CoreAudioError>,
+    ) -> Result<T, CoreAudioError> {
+        match self.source {
+            Source::Object(id) => {
+                let property: Property<T, Global, ReadWrite, Silent, NoExtra> =
+                    Property::new(self.address, size, read, |_| {
+                        // Never written to: the callback only reads
+                        Qualifier::from_bytes(Vec::new())
+                    });
+                get_property_internal(id, property)
+            }
+            Source::Unit(unit) => read_unit_property(unit, self.address, size, read),
         }
     }
 }
 
-/// Data shared between the listener registration site and the C callback
-///
-/// Boxed and passed through the `*mut c_void` client-data pointer registered
-/// with CoreAudio
-/// The callback recovers this by casting back from the pointer
-struct ClientCallbackData<T> {
-    /// The size of the data
-    size: PropertySize,
-    /// Function that deserialises raw bytes into a value of type `T`
-    read: fn(&[u8]) -> Result<T, CoreAudioError>,
-    /// Sending end of the MPSC channel; the callback sends new values here
-    sender: Sender<T>,
+/// Called on every change, on whichever thread CoreAudio reports it
+type Notify = Box<dyn Fn(Change) + Send + Sync>;
+
+/// A listener registered with CoreAudio, which unregisters when dropped
+enum Registration {
+    Object {
+        id: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        /// Boxed again, so that it has a thin pointer to pass to the C callback
+        notify: *mut Notify,
+    },
+    Unit {
+        /// Weak, so that a listener doesn't keep a unit running
+        unit: Weak<UnitInstance>,
+        notify: Arc<UnitNotify>,
+    },
 }
 
-/// Data shared between the listener registration site and the C callback
+// The raw pointer is owned by the registration and only freed on drop, and the
+// closure it points to is `Send + Sync`
+unsafe impl Send for Registration {}
+unsafe impl Sync for Registration {}
+
+/// What a unit's C callback gets a pointer to
 ///
-/// Boxed and passed through the `*mut c_void` client-data pointer registered
-/// with CoreAudio
-/// The callback recovers this by casting back from the pointer
-struct StatelessClientCallbackData {
-    /// Sending end of the MPSC channel; the callback sends a `()` here on each change
-    sender: Sender<()>,
+/// The unit keeps it, because a callback may be running on another thread as
+/// the listener is removed
+struct UnitNotify {
+    address: AudioObjectPropertyAddress,
+    notify: Notify,
+    removed: Finished,
 }
+
+impl KeepAlive for UnitNotify {
+    fn finished(&self) -> bool {
+        self.removed.is_past()
+    }
+}
+
+impl Registration {
+    fn try_new(
+        target: Target,
+        address: AudioObjectPropertyAddress,
+        notify: impl Fn(Change) + Send + Sync + 'static,
+    ) -> Result<Self, CoreAudioError> {
+        let notify: Notify = Box::new(notify);
+
+        match target {
+            Target::Object(id) => {
+                let notify = Box::into_raw(Box::new(notify));
+
+                let status = unsafe {
+                    AudioObjectAddPropertyListener(
+                        id,
+                        NonNull::from(&address),
+                        Some(object_callback),
+                        notify as *mut c_void,
+                    )
+                    .check()
+                };
+
+                if let Err(error) = status {
+                    // Never registered, so nothing else holds the pointer
+                    drop(unsafe { Box::from_raw(notify) });
+                    return Err(error);
+                }
+
+                Ok(Self::Object {
+                    id,
+                    address,
+                    notify,
+                })
+            }
+            Target::Unit(unit) => {
+                let notify = Arc::new(UnitNotify {
+                    address,
+                    notify,
+                    removed: Finished::default(),
+                });
+
+                unsafe {
+                    AudioUnitAddPropertyListener(
+                        unit.raw(),
+                        address.mSelector,
+                        Some(unit_callback),
+                        Arc::as_ptr(&notify) as *mut c_void,
+                    )
+                    .check()?;
+                }
+
+                unit.instance()
+                    .keep(Qualifier::owned_by(Vec::new(), notify.clone()));
+                Ok(Self::Unit {
+                    unit: Arc::downgrade(unit.instance()),
+                    notify,
+                })
+            }
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        match self {
+            Self::Object {
+                id,
+                address,
+                notify,
+            } => unsafe {
+                AudioObjectRemovePropertyListener(
+                    *id,
+                    NonNull::from(&*address),
+                    Some(object_callback),
+                    *notify as *mut c_void,
+                );
+                drop(Box::from_raw(*notify));
+            },
+            Self::Unit { unit, notify } => {
+                // A unit that's gone took its listeners with it
+                if let Some(unit) = unit.upgrade() {
+                    unsafe {
+                        AudioUnitRemovePropertyListenerWithUserData(
+                            unit.raw(),
+                            notify.address.mSelector,
+                            Some(unit_callback),
+                            Arc::as_ptr(notify) as *mut c_void,
+                        );
+                    }
+                }
+                notify.removed.mark();
+            }
+        }
+    }
+}
+
+// ---- Structs ------------
 
 /// Watches a CoreAudio property for changes and delivers new values over a channel
 ///
@@ -96,66 +249,43 @@ struct StatelessClientCallbackData {
 /// - `D` — the object kind the property belongs to (`Device`, `Stream`, etc)
 /// - `A` — the access mode (`ReadOnly` or `ReadWrite`)
 ///
-/// Obtain a `PropertyListener` by calling `add_listener` on an [`AudioObject`](crate::AudioObject)
+/// Obtain a `PropertyListener` by calling `add_listener` on an
+/// [`AudioObject`](crate::AudioObject) or an [`AudioUnit`]
 pub struct PropertyListener<T, D, A> {
-    /// The listener information
-    listener: Listener<D, A>,
-    /// Shared callback context; kept alive for the duration of the listener
-    callback_client_data: *mut ClientCallbackData<T>,
+    /// Removes the listener when dropped
+    _registration: Registration,
     /// Receiving end of the MPSC channel fed by the CoreAudio callback
     receiver: Receiver<T>,
-}
-
-impl<T, D, A> Drop for PropertyListener<T, D, A> {
-    fn drop(&mut self) {
-        unsafe {
-            AudioObjectRemovePropertyListener(
-                self.listener.id,
-                NonNull::from(&self.listener.address),
-                Some(io_callback::<T, D, A>),
-                self.callback_client_data as *mut c_void,
-            );
-            drop(Box::from_raw(self.callback_client_data));
-        }
-    }
+    _property: PhantomData<fn() -> (D, A)>,
 }
 
 impl<T, D, A> PropertyListener<T, D, A> {
-    /// Registers a property listener on the object identified by `id`
+    /// Registers a property listener on `target`
     ///
     /// `read` is the deserialisation function taken from the `Property` constant
     /// and is called inside the CoreAudio callback each time the property changes
-    pub(crate) fn try_new(
-        id: AudioObjectID,
+    pub(crate) fn try_new<'a>(
+        target: impl Into<Target<'a>>,
         size: PropertySize,
         address: AudioObjectPropertyAddress,
         read: fn(&[u8]) -> Result<T, CoreAudioError>,
-    ) -> Result<Self, CoreAudioError> {
+    ) -> Result<Self, CoreAudioError>
+    where
+        T: Send + 'static,
+    {
         let (sender, receiver) = mpsc::channel::<T>();
 
-        let callback_client_data =
-            Box::into_raw(Box::new(ClientCallbackData { size, read, sender }));
-
-        let status = unsafe {
-            AudioObjectAddPropertyListener(
-                id,
-                NonNull::from(&address),
-                Some(io_callback::<T, D, A>),
-                callback_client_data as *mut c_void,
-            )
-            .check()
-        };
-
-        if let Err(error) = status {
-            // Never registered, so nothing else holds the pointer
-            drop(unsafe { Box::from_raw(callback_client_data) });
-            return Err(error);
-        }
+        let registration = Registration::try_new(target.into(), address, move |change| {
+            // The receiver only goes away along with the listener
+            if let Ok(value) = change.read(size, read) {
+                let _ = sender.send(value);
+            }
+        })?;
 
         Ok(Self {
-            listener: Listener::new(id, address),
-            callback_client_data,
+            _registration: registration,
             receiver,
+            _property: PhantomData,
         })
     }
 
@@ -223,64 +353,35 @@ impl<T, D, A> PropertyListener<T, D, A> {
 /// - `A` — the access mode (`ReadOnly` or `ReadWrite`)
 ///
 /// Obtain a `StatelessPropertyListener` by calling `add_stateless_listener` on
-/// an [`AudioObject`](crate::AudioObject)
+/// an [`AudioObject`](crate::AudioObject) or an [`AudioUnit`]
 /// Dropping it removes the listener
 pub struct StatelessPropertyListener<D, A> {
-    /// The listener information
-    listener: Listener<D, A>,
-    /// Shared callback context; kept alive for the duration of the listener
-    callback_client_data: *mut StatelessClientCallbackData,
+    /// Removes the listener when dropped
+    _registration: Registration,
     /// Receiving end of the MPSC channel fed by the CoreAudio callback
     receiver: Receiver<()>,
-}
-
-impl<D, A> Drop for StatelessPropertyListener<D, A> {
-    fn drop(&mut self) {
-        unsafe {
-            AudioObjectRemovePropertyListener(
-                self.listener.id,
-                NonNull::from(&self.listener.address),
-                Some(stateless_io_callback),
-                self.callback_client_data as *mut c_void,
-            );
-            drop(Box::from_raw(self.callback_client_data));
-        }
-    }
+    _property: PhantomData<fn() -> (D, A)>,
 }
 
 impl<D, A> StatelessPropertyListener<D, A> {
-    /// Registers a property listener on the object identified by `id`
+    /// Registers a property listener on `target`
     ///
     /// Only the address is needed, because the property is never read
-    pub(crate) fn try_new(
-        id: AudioObjectID,
+    pub(crate) fn try_new<'a>(
+        target: impl Into<Target<'a>>,
         address: AudioObjectPropertyAddress,
     ) -> Result<Self, CoreAudioError> {
         let (sender, receiver) = mpsc::channel::<()>();
 
-        let callback_client_data =
-            Box::into_raw(Box::new(StatelessClientCallbackData { sender }));
-
-        let status = unsafe {
-            AudioObjectAddPropertyListener(
-                id,
-                NonNull::from(&address),
-                Some(stateless_io_callback),
-                callback_client_data as *mut c_void,
-            )
-            .check()
-        };
-
-        if let Err(error) = status {
-            // Never registered, so nothing else holds the pointer
-            drop(unsafe { Box::from_raw(callback_client_data) });
-            return Err(error);
-        }
+        let registration = Registration::try_new(target.into(), address, move |_| {
+            // The receiver only goes away along with the listener
+            let _ = sender.send(());
+        })?;
 
         Ok(Self {
-            listener: Listener::new(id, address),
-            callback_client_data,
+            _registration: registration,
             receiver,
+            _property: PhantomData,
         })
     }
 
@@ -341,20 +442,15 @@ impl<D, A> StatelessPropertyListener<D, A> {
     }
 }
 
-/// Data shared between a [`CallbackListener`] and its C callback
-struct SinkCallbackData<T> {
-    /// The size of the data
-    size: PropertySize,
-    /// Function that deserialises raw bytes into a value of type `T`
-    read: fn(&[u8]) -> Result<T, CoreAudioError>,
-    /// Called with every new value, or the error reading it
-    sink: Box<dyn Fn(Result<T, CoreAudioError>) + Send + Sync>,
-}
+/// Marks the property a listener is for, without affecting whether the
+/// listener can be moved between threads
+type PropertyOf<T, D, A> = fn() -> (T, D, A);
 
 /// Watches a CoreAudio property and calls a closure on every change
 ///
 /// The closure runs on CoreAudio's notification thread, once per change, in
 /// the order CoreAudio reports them
+/// An audio unit usually runs it on the thread that made the change instead
 /// It gets the property's new value, or the error reading it, so a failing
 /// property is seen rather than silently skipped
 /// Keep it short: hand the value on to wherever the work happens
@@ -363,72 +459,35 @@ struct SinkCallbackData<T> {
 /// a thread waiting for changes, and it can be moved between threads
 ///
 /// Obtain a `CallbackListener` by calling `add_listener_with` on an
-/// [`AudioObject`](crate::AudioObject)
+/// [`AudioObject`](crate::AudioObject) or an [`AudioUnit`]
 /// Dropping it removes the listener
 pub struct CallbackListener<T, D, A> {
-    /// The listener information
-    listener: Listener<D, A>,
-    /// Shared callback context; kept alive for the duration of the listener
-    callback_client_data: *mut SinkCallbackData<T>,
-}
-
-// The raw pointer is owned by the listener and only freed on drop, and the
-// sink it points to is `Send + Sync`
-unsafe impl<T, D, A> Send for CallbackListener<T, D, A> {}
-unsafe impl<T, D, A> Sync for CallbackListener<T, D, A> {}
-
-impl<T, D, A> Drop for CallbackListener<T, D, A> {
-    fn drop(&mut self) {
-        unsafe {
-            AudioObjectRemovePropertyListener(
-                self.listener.id,
-                NonNull::from(&self.listener.address),
-                Some(sink_callback::<T, D, A>),
-                self.callback_client_data as *mut c_void,
-            );
-            drop(Box::from_raw(self.callback_client_data));
-        }
-    }
+    /// Removes the listener when dropped
+    _registration: Registration,
+    _property: PhantomData<PropertyOf<T, D, A>>,
 }
 
 impl<T, D, A> CallbackListener<T, D, A> {
-    /// Registers a property listener on the object identified by `id` that
-    /// calls `sink` on every change
-    pub(crate) fn try_new<S>(
-        id: AudioObjectID,
+    /// Registers a property listener on `target` that calls `sink` on every
+    /// change
+    pub(crate) fn try_new<'a, S>(
+        target: impl Into<Target<'a>>,
         size: PropertySize,
         address: AudioObjectPropertyAddress,
         read: fn(&[u8]) -> Result<T, CoreAudioError>,
         sink: S,
     ) -> Result<Self, CoreAudioError>
     where
+        T: 'static,
         S: Fn(Result<T, CoreAudioError>) + Send + Sync + 'static,
     {
-        let callback_client_data = Box::into_raw(Box::new(SinkCallbackData {
-            size,
-            read,
-            sink: Box::new(sink),
-        }));
-
-        let status = unsafe {
-            AudioObjectAddPropertyListener(
-                id,
-                NonNull::from(&address),
-                Some(sink_callback::<T, D, A>),
-                callback_client_data as *mut c_void,
-            )
-            .check()
-        };
-
-        if let Err(error) = status {
-            // Never registered, so nothing else holds the pointer
-            drop(unsafe { Box::from_raw(callback_client_data) });
-            return Err(error);
-        }
+        let registration = Registration::try_new(target.into(), address, move |change| {
+            sink(change.read(size, read))
+        })?;
 
         Ok(Self {
-            listener: Listener::new(id, address),
-            callback_client_data,
+            _registration: registration,
+            _property: PhantomData,
         })
     }
 
@@ -488,83 +547,49 @@ impl CustomCallbackListener {
 
 // ---- Functions ------------
 
-/// CoreAudio property listener callback
+/// CoreAudio property listener callback for an object
 ///
 /// Called by CoreAudio on a private thread whenever the watched property
 /// changes
-/// Reads the new property value and sends it over the MPSC channel so that the
-/// owning [`PropertyListener`] can deliver it to the caller
-unsafe extern "C-unwind" fn io_callback<T, D, A>(
-    device_id: u32,
-    _queue: u32,
-    address: NonNull<AudioObjectPropertyAddress>,
-    client_data: *mut c_void,
-) -> OSStatus {
-    let client_data = unsafe { &*(client_data as *mut ClientCallbackData<T>) };
-
-    let property: Property<T, D, A, Listenable, NoExtra> = Property::new(
-        unsafe { *address.as_ptr() },
-        client_data.size,
-        client_data.read,
-        // Never written to: the callback only reads
-        |_| Qualifier::from_bytes(Vec::new()),
-    );
-
-    let data = match get_property_internal(device_id, property) {
-        Ok(data) => data,
-        Err(error) => return error.code(),
-    };
-
-    match client_data.sender.send(data) {
-        Ok(_) => 0,
-        Err(_) => -1,
-    }
-}
-
-/// CoreAudio property listener callback for a [`StatelessPropertyListener`]
-///
-/// Called by CoreAudio on a private thread whenever the watched property
-/// changes
-/// Sends a `()` over the MPSC channel without reading the property
 ///
 /// Not generic, so that it has a single address
 /// CoreAudio needs the same address to remove the listener
-unsafe extern "C-unwind" fn stateless_io_callback(
-    _device_id: u32,
-    _queue: u32,
-    _address: NonNull<AudioObjectPropertyAddress>,
-    client_data: *mut c_void,
-) -> OSStatus {
-    let client_data = unsafe { &*(client_data as *mut StatelessClientCallbackData) };
-
-    match client_data.sender.send(()) {
-        Ok(_) => 0,
-        Err(_) => -1,
-    }
-}
-
-/// CoreAudio property listener callback for a [`CallbackListener`]
-///
-/// Called by CoreAudio on a private thread whenever the watched property
-/// changes
-/// Reads the new value and hands it, or the error reading it, to the listener's
-/// sink
-unsafe extern "C-unwind" fn sink_callback<T, D, A>(
-    device_id: u32,
-    _queue: u32,
+unsafe extern "C-unwind" fn object_callback(
+    id: AudioObjectID,
+    _count: u32,
     address: NonNull<AudioObjectPropertyAddress>,
     client_data: *mut c_void,
 ) -> OSStatus {
-    let client_data = unsafe { &*(client_data as *mut SinkCallbackData<T>) };
-
-    let property: Property<T, D, A, Listenable, NoExtra> = Property::new(
-        unsafe { *address.as_ptr() },
-        client_data.size,
-        client_data.read,
-        // Never written to: the callback only reads
-        |_| Qualifier::from_bytes(Vec::new()),
-    );
-
-    (client_data.sink)(get_property_internal(device_id, property));
+    let notify = unsafe { &*(client_data as *const Notify) };
+    notify(Change {
+        source: Source::Object(id),
+        address: unsafe { *address.as_ptr() },
+    });
     0
+}
+
+/// CoreAudio property listener callback for an audio unit
+///
+/// Units only listen by property ID, so changes to any other scope or element
+/// are left out here
+unsafe extern "C-unwind" fn unit_callback(
+    client_data: NonNull<c_void>,
+    unit: AudioComponentInstance,
+    _id: u32,
+    scope: u32,
+    element: u32,
+) {
+    // Holds on to the data, in case the listener is removed in the meantime
+    let data: Arc<UnitNotify> = unsafe {
+        let pointer = client_data.as_ptr() as *const UnitNotify;
+        Arc::increment_strong_count(pointer);
+        Arc::from_raw(pointer)
+    };
+
+    if data.address.mScope == scope && data.address.mElement == element {
+        (data.notify)(Change {
+            source: Source::Unit(unit),
+            address: data.address,
+        });
+    }
 }

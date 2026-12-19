@@ -6,114 +6,263 @@
 //! Access-mode and listener markers are enforced by the trait bounds on
 //! `get_property`, `set_property`, and `add_listener`
 //!
-//! The marker types ([`ReadOnly`], [`ReadWrite`], [`Listenable`], [`Silent`],
-//! [`NoExtra`], [`NeedElement`], [`NeedQualifier`], [`NeedBoth`]) carry no
+//! The marker types ([`ReadOnly`], [`ReadWrite`], [`WriteOnly`],
+//! [`Listenable`], [`Silent`], [`NoExtra`], [`NeedElement`], [`NeedQualifier`], [`NeedBoth`]) carry no
 //! runtime data; they exist solely to drive compile-time checks
 
 #![allow(unsafe_code)]
 
 // ----- Imports ------------
+#[cfg(feature = "process-tap")]
+use crate::tap::{TapDescription, encode_tap_description, read_tap_description};
 use crate::{
     Scope,
-    data_types::{
-        BufferFrameSizeRange, ChannelLayout, ChannelPair, ClockAlgorithm, CustomPropertyInfo,
-        DBRange, HogMode, PowerHint, PropertySize, SampleRateRange, StreamDescription,
-        StreamRangedDescription, TerminalType, TransportType,
-    },
+    audio_unit::*,
+    data_types::*,
+    encode::*,
     errors::CoreAudioError,
-    object::{Device, Global, Process, Stream, System, Tap},
+    io_proc::{RegisteredBufferList, encode_registered_buffer_list, read_registered_buffer_list},
+    object::{
+        AudioBox, Clock, Control, Device, Global, Plugin, Process, Stream, SubTap, System, Tap,
+        Unit,
+    },
+    read::*,
+    workgroup::OSWorkgroup,
 };
-use crate::{encode::*, read::*};
-use core_foundation::{
-    base::{CFType, TCFType},
-    string::CFString,
+use core_foundation::{base::TCFType, runloop::CFRunLoop, string::CFString};
+use objc2_audio_toolbox::{
+    kAUAudioMixProperty_EnableSpatialization, kAUAudioMixProperty_SpatialAudioMixMetadata,
+    kAUMIDISynthProperty_EnablePreload, kAUNBandEQProperty_BiquadCoefficients,
+    kAUNBandEQProperty_MaxNumberOfBands, kAUNBandEQProperty_NumberOfBands,
+    kAUNetReceiveProperty_Hostname, kAUNetReceiveProperty_Password, kAUNetSendProperty_Disconnect,
+    kAUNetSendProperty_Password, kAUNetSendProperty_PortNum, kAUNetSendProperty_ServiceName,
+    kAUNetSendProperty_TransmissionFormat, kAUNetSendProperty_TransmissionFormatIndex,
+    kAUSamplerProperty_LoadAudioFiles, kAUSamplerProperty_LoadInstrument,
+    kAUSamplerProperty_LoadPresetFromBank, kAUVoiceIOProperty_BypassVoiceProcessing,
+    kAUVoiceIOProperty_MuteOutput, kAUVoiceIOProperty_MutedSpeechActivityEventListener,
+    kAUVoiceIOProperty_OtherAudioDuckingConfiguration, kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+    kAudioHardwareServiceDeviceProperty_VirtualMainBalance,
+    kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioOutputUnitProperty_ChannelMap,
+    kAudioOutputUnitProperty_CurrentDevice, kAudioOutputUnitProperty_EnableIO,
+    kAudioOutputUnitProperty_HasIO, kAudioOutputUnitProperty_HostReceivesRemoteControlEvents,
+    kAudioOutputUnitProperty_HostTransportState, kAudioOutputUnitProperty_IsRunning,
+    kAudioOutputUnitProperty_MIDICallbacks, kAudioOutputUnitProperty_NodeComponentDescription,
+    kAudioOutputUnitProperty_OSWorkgroup, kAudioOutputUnitProperty_RemoteControlToHost,
+    kAudioOutputUnitProperty_SetInputCallback, kAudioOutputUnitProperty_StartTime,
+    kAudioOutputUnitProperty_StartTimestampsAtZero, kAudioUnitMigrateProperty_FromPlugin,
+    kAudioUnitMigrateProperty_OldAutomation, kAudioUnitOfflineProperty_InputSize,
+    kAudioUnitOfflineProperty_OutputSize, kAudioUnitOfflineProperty_PreflightName,
+    kAudioUnitOfflineProperty_PreflightRequirements, kAudioUnitOfflineProperty_StartOffset,
+    kAudioUnitProperty_AUHostIdentifier, kAudioUnitProperty_AddParameterMIDIMapping,
+    kAudioUnitProperty_AllParameterMIDIMappings, kAudioUnitProperty_AudioChannelLayout,
+    kAudioUnitProperty_AudioUnitMIDIProtocol, kAudioUnitProperty_BypassEffect,
+    kAudioUnitProperty_CPULoad, kAudioUnitProperty_ClassInfo,
+    kAudioUnitProperty_ClassInfoFromDocument, kAudioUnitProperty_CocoaUI,
+    kAudioUnitProperty_ContextName, kAudioUnitProperty_CurrentPlayTime,
+    kAudioUnitProperty_CurrentPreset, kAudioUnitProperty_DeferredRendererExtraLatency,
+    kAudioUnitProperty_DeferredRendererPullSize, kAudioUnitProperty_DeferredRendererWaitFrames,
+    kAudioUnitProperty_DependentParameters, kAudioUnitProperty_ElementCount,
+    kAudioUnitProperty_ElementName, kAudioUnitProperty_FactoryPresets,
+    kAudioUnitProperty_FastDispatch, kAudioUnitProperty_FrequencyResponse,
+    kAudioUnitProperty_GetUIComponentList, kAudioUnitProperty_HostCallbacks,
+    kAudioUnitProperty_HostMIDIProtocol, kAudioUnitProperty_HotMapParameterMIDIMapping,
+    kAudioUnitProperty_IconLocation, kAudioUnitProperty_InPlaceProcessing,
+    kAudioUnitProperty_InputAnchorTimeStamp, kAudioUnitProperty_InputSamplesInOutput,
+    kAudioUnitProperty_IsInterAppConnected, kAudioUnitProperty_LastRenderError,
+    kAudioUnitProperty_LastRenderSampleTime, kAudioUnitProperty_Latency,
+    kAudioUnitProperty_LoadedOutOfProcess, kAudioUnitProperty_MIDIControlMapping,
+    kAudioUnitProperty_MIDIOutputBufferSizeHint, kAudioUnitProperty_MIDIOutputCallback,
+    kAudioUnitProperty_MIDIOutputCallbackInfo, kAudioUnitProperty_MIDIOutputEventListCallback,
+    kAudioUnitProperty_MakeConnection, kAudioUnitProperty_MatrixDimensions,
+    kAudioUnitProperty_MatrixLevels, kAudioUnitProperty_MaximumFramesPerSlice,
+    kAudioUnitProperty_MeterClipping, kAudioUnitProperty_MeteringMode, kAudioUnitProperty_NickName,
+    kAudioUnitProperty_OfflineRender, kAudioUnitProperty_PannerMode,
+    kAudioUnitProperty_ParameterClumpName, kAudioUnitProperty_ParameterHistoryInfo,
+    kAudioUnitProperty_ParameterIDName, kAudioUnitProperty_ParameterInfo,
+    kAudioUnitProperty_ParameterList, kAudioUnitProperty_ParameterStringFromValue,
+    kAudioUnitProperty_ParameterValueFromString, kAudioUnitProperty_ParameterValueStrings,
+    kAudioUnitProperty_ParametersForOverview, kAudioUnitProperty_PeerURL,
+    kAudioUnitProperty_PresentPreset, kAudioUnitProperty_PresentationLatency,
+    kAudioUnitProperty_RemoteControlEventListener, kAudioUnitProperty_RemoveParameterMIDIMapping,
+    kAudioUnitProperty_RenderContextObserver, kAudioUnitProperty_RenderQuality,
+    kAudioUnitProperty_RequestViewController, kAudioUnitProperty_ReverbRoomType,
+    kAudioUnitProperty_SRCAlgorithm, kAudioUnitProperty_SampleRate,
+    kAudioUnitProperty_SampleRateConverterComplexity, kAudioUnitProperty_ScheduleAudioSlice,
+    kAudioUnitProperty_ScheduleStartTimeStamp, kAudioUnitProperty_ScheduledFileBufferSizeFrames,
+    kAudioUnitProperty_ScheduledFileIDs, kAudioUnitProperty_ScheduledFileNumberBuffers,
+    kAudioUnitProperty_ScheduledFilePrime, kAudioUnitProperty_ScheduledFileRegion,
+    kAudioUnitProperty_SetExternalBuffer, kAudioUnitProperty_SetRenderCallback,
+    kAudioUnitProperty_ShouldAllocateBuffer,
+    kAudioUnitProperty_SpatialMixerAnyInputIsUsingPersonalizedHRTF,
+    kAudioUnitProperty_SpatialMixerAttenuationCurve, kAudioUnitProperty_SpatialMixerDistanceParams,
+    kAudioUnitProperty_SpatialMixerEnableHeadTracking, kAudioUnitProperty_SpatialMixerOutputType,
+    kAudioUnitProperty_SpatialMixerPersonalizedHRTFMode,
+    kAudioUnitProperty_SpatialMixerPointSourceInHeadMode,
+    kAudioUnitProperty_SpatialMixerRenderingFlags, kAudioUnitProperty_SpatialMixerSourceMode,
+    kAudioUnitProperty_SpatializationAlgorithm, kAudioUnitProperty_SpeakerConfiguration,
+    kAudioUnitProperty_StreamFormat, kAudioUnitProperty_SupportedChannelLayoutTags,
+    kAudioUnitProperty_SupportedNumChannels, kAudioUnitProperty_SupportsMPE,
+    kAudioUnitProperty_TailTime, kAudioUnitProperty_UsesInternalReverb, kAudioUnitScope_Global,
+    kAudioUnitScope_Group, kAudioUnitScope_Input, kAudioUnitScope_Output, kAudioUnitScope_Part,
+    kMusicDeviceProperty_BankName, kMusicDeviceProperty_DualSchedulingMode,
+    kMusicDeviceProperty_GroupOutputBus, kMusicDeviceProperty_InstrumentCount,
+    kMusicDeviceProperty_InstrumentName, kMusicDeviceProperty_InstrumentNumber,
+    kMusicDeviceProperty_MIDIXMLNames, kMusicDeviceProperty_PartGroup,
+    kMusicDeviceProperty_SoundBankData, kMusicDeviceProperty_SoundBankFSRef,
+    kMusicDeviceProperty_SoundBankFSSpec, kMusicDeviceProperty_SoundBankURL,
+    kMusicDeviceProperty_StreamFromDisk, kMusicDeviceProperty_SupportsStartStopNote,
 };
+#[allow(deprecated)]
+use objc2_audio_toolbox::{
+    kAUVoiceIOProperty_VoiceProcessingQuality, kAudioUnitProperty_3DMixerDistanceAtten,
+    kAudioUnitProperty_DistanceAttenuationData, kAudioUnitProperty_DopplerShift,
+    kAudioUnitProperty_ReverbPreset,
+};
+#[allow(deprecated)]
+use objc2_core_audio::kAudioHardwarePropertyProcessIsMaster;
+#[cfg(feature = "process-tap")]
+use objc2_core_audio::kAudioTapPropertyDescription;
 use objc2_core_audio::{
     AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyScope,
     AudioObjectPropertySelector, kAudioAggregateDevicePropertyActiveSubDeviceList,
-    kAudioAggregateDevicePropertyClockDevice, kAudioAggregateDevicePropertyFullSubDeviceList,
-    kAudioAggregateDevicePropertyMainSubDevice, kAudioAggregateDevicePropertySubTapList,
-    kAudioAggregateDevicePropertyTapList, kAudioDeviceProcessorOverload,
+    kAudioAggregateDevicePropertyClockDevice, kAudioAggregateDevicePropertyComposition,
+    kAudioAggregateDevicePropertyFullSubDeviceList, kAudioAggregateDevicePropertyMainSubDevice,
+    kAudioAggregateDevicePropertySubTapList, kAudioAggregateDevicePropertyTapList,
+    kAudioBooleanControlPropertyValue, kAudioBoxPropertyAcquired,
+    kAudioBoxPropertyAcquisitionFailed, kAudioBoxPropertyBoxUID, kAudioBoxPropertyClockDeviceList,
+    kAudioBoxPropertyDeviceList, kAudioBoxPropertyHasAudio, kAudioBoxPropertyHasMIDI,
+    kAudioBoxPropertyHasVideo, kAudioBoxPropertyIsProtected, kAudioBoxPropertyTransportType,
+    kAudioClockDevicePropertyAvailableNominalSampleRates, kAudioClockDevicePropertyClockDomain,
+    kAudioClockDevicePropertyControlList, kAudioClockDevicePropertyDeviceIsAlive,
+    kAudioClockDevicePropertyDeviceIsRunning, kAudioClockDevicePropertyDeviceUID,
+    kAudioClockDevicePropertyLatency, kAudioClockDevicePropertyNominalSampleRate,
+    kAudioClockDevicePropertyTransportType, kAudioControlPropertyElement,
+    kAudioControlPropertyScope, kAudioControlPropertyVariant, kAudioDeviceProcessorOverload,
     kAudioDevicePropertyActualSampleRate, kAudioDevicePropertyAvailableNominalSampleRates,
     kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyBufferFrameSizeRange,
+    kAudioDevicePropertyBufferSize, kAudioDevicePropertyBufferSizeRange,
+    kAudioDevicePropertyChannelCategoryName, kAudioDevicePropertyChannelName,
     kAudioDevicePropertyChannelNominalLineLevel,
+    kAudioDevicePropertyChannelNominalLineLevelNameForID,
     kAudioDevicePropertyChannelNominalLineLevelNameForIDCFString,
-    kAudioDevicePropertyChannelNominalLineLevels, kAudioDevicePropertyClipLight,
-    kAudioDevicePropertyClockAlgorithm, kAudioDevicePropertyClockDevice,
-    kAudioDevicePropertyClockDomain, kAudioDevicePropertyClockIsStable,
-    kAudioDevicePropertyClockSource, kAudioDevicePropertyClockSourceKindForID,
+    kAudioDevicePropertyChannelNominalLineLevels, kAudioDevicePropertyChannelNumberName,
+    kAudioDevicePropertyClipLight, kAudioDevicePropertyClockAlgorithm,
+    kAudioDevicePropertyClockDevice, kAudioDevicePropertyClockDomain,
+    kAudioDevicePropertyClockIsStable, kAudioDevicePropertyClockSource,
+    kAudioDevicePropertyClockSourceKindForID, kAudioDevicePropertyClockSourceNameForID,
     kAudioDevicePropertyClockSourceNameForIDCFString, kAudioDevicePropertyClockSources,
     kAudioDevicePropertyConfigurationApplication, kAudioDevicePropertyDataSource,
-    kAudioDevicePropertyDataSourceKindForID, kAudioDevicePropertyDataSourceNameForIDCFString,
-    kAudioDevicePropertyDataSources, kAudioDevicePropertyDeviceCanBeDefaultDevice,
+    kAudioDevicePropertyDataSourceKindForID, kAudioDevicePropertyDataSourceNameForID,
+    kAudioDevicePropertyDataSourceNameForIDCFString, kAudioDevicePropertyDataSources,
+    kAudioDevicePropertyDeviceCanBeDefaultDevice,
     kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioDevicePropertyDeviceHasChanged,
     kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceIsRunning,
-    kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyHighPassFilterSetting,
+    kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioDevicePropertyDeviceManufacturer,
+    kAudioDevicePropertyDeviceName, kAudioDevicePropertyDeviceUID,
+    kAudioDevicePropertyDriverShouldOwniSub, kAudioDevicePropertyHighPassFilterSetting,
+    kAudioDevicePropertyHighPassFilterSettingNameForID,
     kAudioDevicePropertyHighPassFilterSettingNameForIDCFString,
     kAudioDevicePropertyHighPassFilterSettings, kAudioDevicePropertyHogMode,
-    kAudioDevicePropertyIOCycleUsage, kAudioDevicePropertyIOStoppedAbnormally,
+    kAudioDevicePropertyIOCycleUsage, kAudioDevicePropertyIOProcStreamUsage,
+    kAudioDevicePropertyIOStoppedAbnormally, kAudioDevicePropertyIOThreadOSWorkgroup,
     kAudioDevicePropertyIcon, kAudioDevicePropertyIsHidden, kAudioDevicePropertyJackIsConnected,
     kAudioDevicePropertyLatency, kAudioDevicePropertyListenback, kAudioDevicePropertyModelUID,
     kAudioDevicePropertyMute, kAudioDevicePropertyNominalSampleRate,
     kAudioDevicePropertyPhantomPower, kAudioDevicePropertyPhaseInvert,
     kAudioDevicePropertyPlayThru, kAudioDevicePropertyPlayThruDestination,
+    kAudioDevicePropertyPlayThruDestinationNameForID,
     kAudioDevicePropertyPlayThruDestinationNameForIDCFString,
     kAudioDevicePropertyPlayThruDestinations, kAudioDevicePropertyPlayThruSolo,
     kAudioDevicePropertyPlayThruStereoPan, kAudioDevicePropertyPlayThruStereoPanChannels,
     kAudioDevicePropertyPlayThruVolumeDecibels, kAudioDevicePropertyPlayThruVolumeDecibelsToScalar,
+    kAudioDevicePropertyPlayThruVolumeDecibelsToScalarTransferFunction,
     kAudioDevicePropertyPlayThruVolumeRangeDecibels, kAudioDevicePropertyPlayThruVolumeScalar,
     kAudioDevicePropertyPlayThruVolumeScalarToDecibels, kAudioDevicePropertyPlugIn,
     kAudioDevicePropertyPreferredChannelLayout, kAudioDevicePropertyPreferredChannelsForStereo,
-    kAudioDevicePropertyProcessMute, kAudioDevicePropertyRelatedDevices,
-    kAudioDevicePropertySafetyOffset, kAudioDevicePropertySolo, kAudioDevicePropertyStereoPan,
-    kAudioDevicePropertyStereoPanChannels, kAudioDevicePropertyStreamConfiguration,
-    kAudioDevicePropertyStreams, kAudioDevicePropertySubMute,
+    kAudioDevicePropertyProcessMute, kAudioDevicePropertyRegisterBufferList,
+    kAudioDevicePropertyRelatedDevices, kAudioDevicePropertySafetyOffset, kAudioDevicePropertySolo,
+    kAudioDevicePropertyStereoPan, kAudioDevicePropertyStereoPanChannels,
+    kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyStreamFormat,
+    kAudioDevicePropertyStreamFormatMatch, kAudioDevicePropertyStreamFormatSupported,
+    kAudioDevicePropertyStreamFormats, kAudioDevicePropertyStreams, kAudioDevicePropertySubMute,
     kAudioDevicePropertySubVolumeDecibels, kAudioDevicePropertySubVolumeDecibelsToScalar,
+    kAudioDevicePropertySubVolumeDecibelsToScalarTransferFunction,
     kAudioDevicePropertySubVolumeRangeDecibels, kAudioDevicePropertySubVolumeScalar,
-    kAudioDevicePropertySubVolumeScalarToDecibels, kAudioDevicePropertyTalkback,
-    kAudioDevicePropertyTransportType, kAudioDevicePropertyUsesVariableBufferFrameSizes,
+    kAudioDevicePropertySubVolumeScalarToDecibels, kAudioDevicePropertySupportsMixing,
+    kAudioDevicePropertyTalkback, kAudioDevicePropertyTransportType,
+    kAudioDevicePropertyUsesVariableBufferFrameSizes,
     kAudioDevicePropertyVoiceActivityDetectionEnable,
     kAudioDevicePropertyVoiceActivityDetectionState, kAudioDevicePropertyVolumeDecibels,
-    kAudioDevicePropertyVolumeDecibelsToScalar, kAudioDevicePropertyVolumeRangeDecibels,
-    kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyVolumeScalarToDecibels,
-    kAudioDevicePropertyWantsControlsRestored, kAudioDevicePropertyWantsStreamFormatsRestored,
-    kAudioDevicePropertyZeroTimeStampPeriod, kAudioEndPointDevicePropertyEndPointList,
-    kAudioEndPointDevicePropertyIsPrivate, kAudioHardwarePropertyBoxList,
+    kAudioDevicePropertyVolumeDecibelsToScalar,
+    kAudioDevicePropertyVolumeDecibelsToScalarTransferFunction,
+    kAudioDevicePropertyVolumeRangeDecibels, kAudioDevicePropertyVolumeScalar,
+    kAudioDevicePropertyVolumeScalarToDecibels, kAudioDevicePropertyWantsControlsRestored,
+    kAudioDevicePropertyWantsStreamFormatsRestored, kAudioDevicePropertyZeroTimeStampPeriod,
+    kAudioEndPointDevicePropertyComposition, kAudioEndPointDevicePropertyEndPointList,
+    kAudioEndPointDevicePropertyIsPrivate, kAudioHardwarePropertyBootChimeVolumeDecibels,
+    kAudioHardwarePropertyBootChimeVolumeDecibelsToScalar,
+    kAudioHardwarePropertyBootChimeVolumeDecibelsToScalarTransferFunction,
+    kAudioHardwarePropertyBootChimeVolumeRangeDecibels,
+    kAudioHardwarePropertyBootChimeVolumeScalar,
+    kAudioHardwarePropertyBootChimeVolumeScalarToDecibels, kAudioHardwarePropertyBoxList,
     kAudioHardwarePropertyClockDeviceList, kAudioHardwarePropertyDefaultInputDevice,
     kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice,
-    kAudioHardwarePropertyDevices, kAudioHardwarePropertyHogModeIsAllowed,
-    kAudioHardwarePropertyIsInitingOrExiting, kAudioHardwarePropertyMixStereoToMono,
+    kAudioHardwarePropertyDeviceForUID, kAudioHardwarePropertyDevices,
+    kAudioHardwarePropertyHogModeIsAllowed, kAudioHardwarePropertyIsInitingOrExiting,
+    kAudioHardwarePropertyMixStereoToMono, kAudioHardwarePropertyPlugInForBundleID,
     kAudioHardwarePropertyPlugInList, kAudioHardwarePropertyPowerHint,
     kAudioHardwarePropertyProcessInputMute, kAudioHardwarePropertyProcessIsAudible,
     kAudioHardwarePropertyProcessIsMain, kAudioHardwarePropertyProcessObjectList,
-    kAudioHardwarePropertyServiceRestarted, kAudioHardwarePropertySleepingIsAllowed,
-    kAudioHardwarePropertyTapList, kAudioHardwarePropertyTranslateBundleIDToPlugIn,
+    kAudioHardwarePropertyRunLoop, kAudioHardwarePropertyServiceRestarted,
+    kAudioHardwarePropertySleepingIsAllowed, kAudioHardwarePropertyTapList,
+    kAudioHardwarePropertyTranslateBundleIDToPlugIn,
     kAudioHardwarePropertyTranslateBundleIDToTransportManager,
     kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioHardwarePropertyTranslateUIDToBox,
     kAudioHardwarePropertyTranslateUIDToClockDevice, kAudioHardwarePropertyTranslateUIDToDevice,
     kAudioHardwarePropertyTranslateUIDToTap, kAudioHardwarePropertyTransportManagerList,
     kAudioHardwarePropertyUnloadingIsAllowed, kAudioHardwarePropertyUserIDChanged,
-    kAudioHardwarePropertyUserSessionIsActiveOrHeadless, kAudioObjectPropertyBaseClass,
+    kAudioHardwarePropertyUserSessionIsActiveOrHeadless,
+    kAudioLevelControlPropertyConvertDecibelsToScalar,
+    kAudioLevelControlPropertyConvertScalarToDecibels, kAudioLevelControlPropertyDecibelRange,
+    kAudioLevelControlPropertyDecibelValue,
+    kAudioLevelControlPropertyDecibelsToScalarTransferFunction,
+    kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyBaseClass,
     kAudioObjectPropertyClass, kAudioObjectPropertyControlList, kAudioObjectPropertyCreator,
     kAudioObjectPropertyCustomPropertyInfoList, kAudioObjectPropertyElementCategoryName,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyElementName,
     kAudioObjectPropertyElementNumberName, kAudioObjectPropertyFirmwareVersion,
-    kAudioObjectPropertyIdentify, kAudioObjectPropertyManufacturer, kAudioObjectPropertyModelName,
-    kAudioObjectPropertyName, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyOwner,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+    kAudioObjectPropertyIdentify, kAudioObjectPropertyListenerAdded,
+    kAudioObjectPropertyListenerRemoved, kAudioObjectPropertyManufacturer,
+    kAudioObjectPropertyModelName, kAudioObjectPropertyName, kAudioObjectPropertyOwnedObjects,
+    kAudioObjectPropertyOwner, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
     kAudioObjectPropertyScopeOutput, kAudioObjectPropertyScopePlayThrough,
-    kAudioObjectPropertySerialNumber, kAudioProcessPropertyBundleID, kAudioProcessPropertyDevices,
-    kAudioProcessPropertyIsRunning, kAudioProcessPropertyIsRunningInput,
-    kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID,
-    kAudioStreamPropertyAvailablePhysicalFormats, kAudioStreamPropertyAvailableVirtualFormats,
-    kAudioStreamPropertyDirection, kAudioStreamPropertyIsActive, kAudioStreamPropertyLatency,
-    kAudioStreamPropertyPhysicalFormat, kAudioStreamPropertyStartingChannel,
-    kAudioStreamPropertyTerminalType, kAudioStreamPropertyVirtualFormat, kAudioTapPropertyFormat,
-    kAudioTapPropertyUID,
+    kAudioObjectPropertySerialNumber, kAudioPlugInCreateAggregateDevice,
+    kAudioPlugInDestroyAggregateDevice, kAudioPlugInPropertyBoxList, kAudioPlugInPropertyBundleID,
+    kAudioPlugInPropertyClockDeviceList, kAudioPlugInPropertyDeviceList,
+    kAudioPlugInPropertyResourceBundle, kAudioPlugInPropertyTranslateUIDToBox,
+    kAudioPlugInPropertyTranslateUIDToClockDevice, kAudioPlugInPropertyTranslateUIDToDevice,
+    kAudioProcessPropertyBundleID, kAudioProcessPropertyDevices, kAudioProcessPropertyIsRunning,
+    kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput,
+    kAudioProcessPropertyPID, kAudioSelectorControlPropertyAvailableItems,
+    kAudioSelectorControlPropertyCurrentItem, kAudioSelectorControlPropertyItemKind,
+    kAudioSelectorControlPropertyItemName, kAudioSliderControlPropertyRange,
+    kAudioSliderControlPropertyValue, kAudioStereoPanControlPropertyPanningChannels,
+    kAudioStereoPanControlPropertyValue, kAudioStreamPropertyAvailablePhysicalFormats,
+    kAudioStreamPropertyAvailableVirtualFormats, kAudioStreamPropertyDirection,
+    kAudioStreamPropertyIsActive, kAudioStreamPropertyLatency, kAudioStreamPropertyPhysicalFormat,
+    kAudioStreamPropertyPhysicalFormatMatch, kAudioStreamPropertyPhysicalFormatSupported,
+    kAudioStreamPropertyPhysicalFormats, kAudioStreamPropertyStartingChannel,
+    kAudioStreamPropertyTerminalType, kAudioStreamPropertyVirtualFormat,
+    kAudioSubDevicePropertyDriftCompensation, kAudioSubDevicePropertyDriftCompensationQuality,
+    kAudioSubDevicePropertyExtraLatency, kAudioSubTapPropertyDriftCompensation,
+    kAudioSubTapPropertyDriftCompensationQuality, kAudioSubTapPropertyExtraLatency,
+    kAudioTapPropertyFormat, kAudioTapPropertyUID, kAudioTransportManagerCreateEndPointDevice,
+    kAudioTransportManagerDestroyEndPointDevice, kAudioTransportManagerPropertyEndPointList,
+    kAudioTransportManagerPropertyTranslateUIDToEndPoint,
+    kAudioTransportManagerPropertyTransportType,
 };
 use objc2_core_audio_types::{AudioStreamBasicDescription, AudioValueRange};
-use std::{marker::PhantomData, path::PathBuf};
+use std::{marker::PhantomData, path::PathBuf, sync::Arc};
 
 // ---- Structs -------------
 /// Indicates a property to be read only
@@ -121,6 +270,19 @@ pub struct ReadOnly;
 
 /// Indicates a property to be readable and writeable
 pub struct ReadWrite;
+
+/// Indicates a property to be write only
+///
+/// Reading one is a compile error:
+///
+/// ```compile_fail,E0277
+/// use coreaudio::{AudioUnit, MissingElement, UNIT_INPUT_SET_RENDER_CALLBACK};
+///
+/// fn read(unit: &AudioUnit) {
+///     let _ = unit.get_property(UNIT_INPUT_SET_RENDER_CALLBACK.for_element(0));
+/// }
+/// ```
+pub struct WriteOnly;
 
 /// Indicates a property to be listenable
 pub struct Listenable;
@@ -146,7 +308,8 @@ pub struct NeedBoth<T>(T);
 /// usage:
 /// - `T` — the Rust type the property value deserialises to
 /// - `Object` — which [`AudioObject`](crate::AudioObject) kind owns this property
-/// - `Access` — [`ReadOnly`] or [`ReadWrite`]; gates `set_property`
+/// - `Access` — [`ReadOnly`], [`ReadWrite`] or [`WriteOnly`]; gates
+///   `get_property` and `set_property`
 /// - `L` — [`Listenable`] or [`Silent`]; gates `add_listener`
 /// - `E` — readiness marker: [`NoExtra`] means the property is fully
 ///   specified; [`NeedElement`], [`NeedQualifier`], and [`NeedBoth`] indicate
@@ -203,17 +366,87 @@ impl<T, Object, Access, L, E> Property<T, Object, Access, L, E> {
 #[derive(Clone)]
 pub struct Qualifier {
     pub(crate) bytes: Vec<u8>,
+    /// What `bytes` points to, if anything
     /// A CoreFoundation qualifier (a `CFStringRef`, `CFArrayRef`, ...) is a
     /// pointer: `bytes` holds the pointer, and this holds the object it points to
-    _object: Option<CFType>,
+    pub(crate) owner: Option<Arc<dyn KeepAlive>>,
+}
+
+/// Something the bytes of a [`Qualifier`] point to
+///
+/// `AudioObject` only needs it to live as long as the call
+/// An [`AudioUnit`](crate::AudioUnit) holds on to it until
+/// [`finished`](Self::finished), because units go on using callbacks and
+/// buffers after the call that set them has returned
+pub(crate) trait KeepAlive: Send + Sync {
+    /// Tells the value which unit it's about to be given to
+    ///
+    /// Returning an error refuses the unit, before it sees the value
+    fn attach(&self, _unit: &AudioUnit) -> Result<(), CoreAudioError> {
+        Ok(())
+    }
+
+    /// Whether CoreAudio is done with the value once the call setting it has
+    /// returned
+    fn finished(&self) -> bool {
+        true
+    }
+}
+
+/// A value that's only held to be dropped later
+struct Held<T> {
+    _value: T,
+    /// Whether it has to live as long as the unit it's given to
+    for_life: bool,
+}
+
+// The value can't be reached from here, only dropped
+// What's held are CoreFoundation objects, whose reference counts are atomic,
+// plain buffers, and blocks made from closures that are `Send + Sync`
+unsafe impl<T> Send for Held<T> {}
+unsafe impl<T> Sync for Held<T> {}
+
+impl<T> KeepAlive for Held<T> {
+    fn finished(&self) -> bool {
+        !self.for_life
+    }
 }
 
 impl Qualifier {
     /// Qualifier data that's just these bytes
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes, owner: None }
+    }
+
+    /// Data that points into `value`, which CoreAudio copies or retains during
+    /// the call
+    pub(crate) fn holding<T: 'static>(bytes: Vec<u8>, value: T) -> Self {
+        Self::owned_by(
+            bytes,
+            Arc::new(Held {
+                _value: value,
+                for_life: false,
+            }),
+        )
+    }
+
+    /// Data that points into `value`, which a unit may use until it's disposed
+    /// of
+    pub(crate) fn holding_for_life<T: 'static>(bytes: Vec<u8>, value: T) -> Self {
+        Self::owned_by(
+            bytes,
+            Arc::new(Held {
+                _value: value,
+                for_life: true,
+            }),
+        )
+    }
+
+    /// Data that points into `owner`
+    pub(crate) fn owned_by(bytes: Vec<u8>, owner: Arc<dyn KeepAlive>) -> Self {
         Self {
             bytes,
-            _object: None,
+            owner: Some(owner),
         }
     }
 
@@ -225,10 +458,7 @@ impl Qualifier {
     /// A CoreFoundation qualifier: CoreAudio takes a reference to the object
     pub(crate) fn from_object<T: TCFType>(object: T) -> Self {
         let pointer = object.as_CFTypeRef() as usize;
-        Self {
-            bytes: pointer.to_ne_bytes().to_vec(),
-            _object: Some(object.into_CFType()),
-        }
+        Self::holding(pointer.to_ne_bytes().to_vec(), object.into_CFType())
     }
 }
 
@@ -246,6 +476,13 @@ const fn address(
         mElement: kAudioObjectPropertyElementMain,
     }
 }
+
+// ---- Selectors ----
+
+/// Missing from `objc2-core-audio`
+#[allow(non_upper_case_globals)]
+const kAudioDevicePropertySuggestedReferenceDevice: AudioObjectPropertySelector =
+    u32::from_be_bytes(*b"eord");
 
 // ---- AudioObject constants ----
 // These properties are defined on the base AudioObject type and apply to any audio object
@@ -588,6 +825,36 @@ pub const OBJECT_CUSTOM_PROPERTY_INFO_LIST: Property<
     read_vec_custom_property_info,
     encode_vec_custom_property_info,
 );
+
+/// The address a listener was just added to
+///
+/// The HAL uses this to notify plug-in objects; CoreAudio says it is not for
+/// applications
+pub const OBJECT_LISTENER_ADDED: Property<PropertyAddress, Global, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioObjectPropertyListenerAdded,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_property_address,
+        encode_property_address,
+    );
+
+/// The address a listener was just removed from
+///
+/// The HAL uses this to notify plug-in objects; CoreAudio says it is not for
+/// applications
+pub const OBJECT_LISTENER_REMOVED: Property<PropertyAddress, Global, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioObjectPropertyListenerRemoved,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_property_address,
+        encode_property_address,
+    );
 
 // ---- Device constants ----
 
@@ -1233,7 +1500,7 @@ pub const DEVICE_OUTPUT_PREFERRED_CHANNELS_FOR_STEREO: Property<
 ///
 /// Apps read this to decide which channel carries which part of a
 /// multichannel mix
-/// Write a layout with one [`ChannelLabel`](crate::ChannelLabel) per channel
+/// Write a layout with one [`ChannelLabel`] per channel
 /// (use `UNUSED` for spare channels) to change it
 pub const DEVICE_PREFERRED_CHANNEL_LAYOUT_OUTPUT: Property<
     ChannelLayout,
@@ -2348,115 +2615,140 @@ pub const DEVICE_OUTPUT_DATA_SOURCES: Property<
 
 /// The display name of a data source, looked up by its ID
 ///
-/// Provide the channel as the element and the source ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the source ID
 /// Use the IDs from `DEVICE_DATA_SOURCES` to resolve names for all available
 /// sources
-pub const DEVICE_DATA_SOURCE_NAME: Property<String, Device, ReadOnly, Silent, NeedBoth<u32>> =
-    Property::new(
-        address(
-            kAudioDevicePropertyDataSourceNameForIDCFString,
-            kAudioObjectPropertyScopeGlobal,
-        ),
-        PropertySize::Unknown,
-        read_string,
-        encode_string,
-    );
+pub const DEVICE_DATA_SOURCE_NAME: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyDataSourceNameForIDCFString,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
+);
 
 /// The display name of a data source, looked up by its ID
 ///
-/// Provide the channel as the element and the source ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the source ID
 /// Use the IDs from `DEVICE_INPUT_DATA_SOURCES` to resolve names for all available
 /// sources
 ///
 /// Input scoped
-pub const DEVICE_INPUT_DATA_SOURCE_NAME: Property<String, Device, ReadOnly, Silent, NeedBoth<u32>> =
-    Property::new(
-        address(
-            kAudioDevicePropertyDataSourceNameForIDCFString,
-            kAudioObjectPropertyScopeInput,
-        ),
-        PropertySize::Unknown,
-        read_string,
-        encode_string,
-    );
+pub const DEVICE_INPUT_DATA_SOURCE_NAME: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyDataSourceNameForIDCFString,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
+);
 
 /// The display name of a data source, looked up by its ID
 ///
-/// Provide the channel as the element and the source ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the source ID
 /// Use the IDs from `DEVICE_OUTPUT_DATA_SOURCES` to resolve names for all available
 /// sources
 ///
 /// Output scoped
 pub const DEVICE_OUTPUT_DATA_SOURCE_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedBoth<u32>,
+    NeedElement,
 > = Property::new(
     address(
         kAudioDevicePropertyDataSourceNameForIDCFString,
         kAudioObjectPropertyScopeOutput,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// The kind of a data source, looked up by its ID
 ///
-/// Provide the channel as the element and the source ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the source ID
 /// The kind is a four-character code, typically a transport type
-pub const DEVICE_DATA_SOURCE_KIND: Property<u32, Device, ReadOnly, Silent, NeedBoth<u32>> =
-    Property::new(
-        address(
-            kAudioDevicePropertyDataSourceKindForID,
-            kAudioObjectPropertyScopeGlobal,
-        ),
-        PropertySize::Known(size_of::<u32>() as u32),
-        read_u32,
-        encode_u32,
-    );
+pub const DEVICE_DATA_SOURCE_KIND: Property<
+    ValueTranslation<u32, u32>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyDataSourceKindForID,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_id_to_id_translation,
+    encode_id_to_id_translation,
+);
 
 /// The kind of a data source, looked up by its ID
 ///
-/// Provide the channel as the element and the source ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the source ID
 /// The kind is a four-character code, typically a transport type
 ///
 /// Input scoped
-pub const DEVICE_INPUT_DATA_SOURCE_KIND: Property<u32, Device, ReadOnly, Silent, NeedBoth<u32>> =
-    Property::new(
-        address(
-            kAudioDevicePropertyDataSourceKindForID,
-            kAudioObjectPropertyScopeInput,
-        ),
-        PropertySize::Known(size_of::<u32>() as u32),
-        read_u32,
-        encode_u32,
-    );
+pub const DEVICE_INPUT_DATA_SOURCE_KIND: Property<
+    ValueTranslation<u32, u32>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyDataSourceKindForID,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_id_translation,
+    encode_id_to_id_translation,
+);
 
 /// The kind of a data source, looked up by its ID
 ///
-/// Provide the channel as the element and the source ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the source ID
 /// The kind is a four-character code, typically a transport type
 ///
 /// Output scoped
-pub const DEVICE_OUTPUT_DATA_SOURCE_KIND: Property<u32, Device, ReadOnly, Silent, NeedBoth<u32>> =
-    Property::new(
-        address(
-            kAudioDevicePropertyDataSourceKindForID,
-            kAudioObjectPropertyScopeOutput,
-        ),
-        PropertySize::Known(size_of::<u32>() as u32),
-        read_u32,
-        encode_u32,
-    );
+pub const DEVICE_OUTPUT_DATA_SOURCE_KIND: Property<
+    ValueTranslation<u32, u32>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyDataSourceKindForID,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_id_translation,
+    encode_id_to_id_translation,
+);
 
 /// The ID of the clock source the device is currently synchronised to
 ///
@@ -2497,34 +2789,44 @@ pub const DEVICE_CLOCK_SOURCES: Property<
 
 /// The display name of a clock source, looked up by its ID
 ///
-/// Provide the source ID (`u32`) as the qualifier
+/// Read it with `translate`, passing the source ID
 /// Use the IDs from `DEVICE_CLOCK_SOURCES` to resolve names for all available
 /// sources
-pub const DEVICE_CLOCK_SOURCE_NAME: Property<String, Device, ReadOnly, Silent, NeedQualifier<u32>> =
-    Property::new(
-        address(
-            kAudioDevicePropertyClockSourceNameForIDCFString,
-            kAudioObjectPropertyScopeGlobal,
-        ),
-        PropertySize::Unknown,
-        read_string,
-        encode_string,
-    );
+pub const DEVICE_CLOCK_SOURCE_NAME: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyClockSourceNameForIDCFString,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
+);
 
 /// The kind of a clock source, looked up by its ID
 ///
-/// Provide the source ID (`u32`) as the qualifier
+/// Read it with `translate`, passing the source ID
 /// The kind is a four-character code, typically a transport type
-pub const DEVICE_CLOCK_SOURCE_KIND: Property<u32, Device, ReadOnly, Silent, NeedQualifier<u32>> =
-    Property::new(
-        address(
-            kAudioDevicePropertyClockSourceKindForID,
-            kAudioObjectPropertyScopeGlobal,
-        ),
-        PropertySize::Known(size_of::<u32>() as u32),
-        read_u32,
-        encode_u32,
-    );
+pub const DEVICE_CLOCK_SOURCE_KIND: Property<
+    ValueTranslation<u32, u32>,
+    Device,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyClockSourceKindForID,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_id_to_id_translation,
+    encode_id_to_id_translation,
+);
 
 /// The ID of the currently active play-through destination
 ///
@@ -2565,23 +2867,23 @@ pub const DEVICE_PLAY_THRU_DESTINATIONS: Property<
 
 /// The display name of a play-through destination, looked up by its ID
 ///
-/// Provide the destination ID (`u32`) as the qualifier
+/// Read it with `translate`, passing the destination ID
 /// Use the IDs from `DEVICE_PLAY_THRU_DESTINATIONS` to resolve names for all
 /// destinations
 pub const DEVICE_PLAY_THRU_DESTINATION_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedQualifier<u32>,
+    NoExtra,
 > = Property::new(
     address(
         kAudioDevicePropertyPlayThruDestinationNameForIDCFString,
         kAudioObjectPropertyScopePlayThrough,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// Whether play-through is on for the specified channel
@@ -2872,69 +3174,69 @@ pub const DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVELS: Property<
 
 /// The display name of a nominal line level, looked up by its ID
 ///
-/// Provide the channel as the element and the level ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the level ID
 /// Use the IDs from `DEVICE_CHANNEL_NOMINAL_LINE_LEVELS`
 pub const DEVICE_CHANNEL_NOMINAL_LINE_LEVEL_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedBoth<u32>,
+    NeedElement,
 > = Property::new(
     address(
         kAudioDevicePropertyChannelNominalLineLevelNameForIDCFString,
         kAudioObjectPropertyScopeGlobal,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// The display name of a nominal line level, looked up by its ID
 ///
-/// Provide the channel as the element and the level ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the level ID
 /// Use the IDs from `DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVELS`
 ///
 /// Input scoped
 pub const DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedBoth<u32>,
+    NeedElement,
 > = Property::new(
     address(
         kAudioDevicePropertyChannelNominalLineLevelNameForIDCFString,
         kAudioObjectPropertyScopeInput,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// The display name of a nominal line level, looked up by its ID
 ///
-/// Provide the channel as the element and the level ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the level ID
 /// Use the IDs from `DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVELS`
 ///
 /// Output scoped
 pub const DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedBoth<u32>,
+    NeedElement,
 > = Property::new(
     address(
         kAudioDevicePropertyChannelNominalLineLevelNameForIDCFString,
         kAudioObjectPropertyScopeOutput,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// The ID of the high-pass filter setting currently active on the specified channel
@@ -3073,69 +3375,69 @@ pub const DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTINGS: Property<
 
 /// The display name of a high-pass filter setting, looked up by its ID
 ///
-/// Provide the channel as the element and the setting ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the setting ID
 /// Use the IDs from `DEVICE_HIGH_PASS_FILTER_SETTINGS`
 pub const DEVICE_HIGH_PASS_FILTER_SETTING_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedBoth<u32>,
+    NeedElement,
 > = Property::new(
     address(
         kAudioDevicePropertyHighPassFilterSettingNameForIDCFString,
         kAudioObjectPropertyScopeGlobal,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// The display name of a high-pass filter setting, looked up by its ID
 ///
-/// Provide the channel as the element and the setting ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the setting ID
 /// Use the IDs from `DEVICE_INPUT_HIGH_PASS_FILTER_SETTINGS`
 ///
 /// Input scoped
 pub const DEVICE_INPUT_HIGH_PASS_FILTER_SETTING_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedBoth<u32>,
+    NeedElement,
 > = Property::new(
     address(
         kAudioDevicePropertyHighPassFilterSettingNameForIDCFString,
         kAudioObjectPropertyScopeInput,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// The display name of a high-pass filter setting, looked up by its ID
 ///
-/// Provide the channel as the element and the setting ID (`u32`) as the
-/// qualifier
+/// Provide the channel as the element and read it with `translate`, passing
+/// the setting ID
 /// Use the IDs from `DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTINGS`
 ///
 /// Output scoped
 pub const DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTING_NAME: Property<
-    String,
+    ValueTranslation<u32, String>,
     Device,
     ReadOnly,
     Silent,
-    NeedBoth<u32>,
+    NeedElement,
 > = Property::new(
     address(
         kAudioDevicePropertyHighPassFilterSettingNameForIDCFString,
         kAudioObjectPropertyScopeOutput,
     ),
     PropertySize::Unknown,
-    read_string,
-    encode_string,
+    read_id_to_string_translation,
+    encode_id_to_string_translation,
 );
 
 /// The LFE (subwoofer) channel volume as a linear scalar (`0.0` = silence, `1.0` = full scale)
@@ -3366,6 +3668,1271 @@ pub const DEVICE_OUTPUT_SUB_MUTE: Property<bool, Device, ReadWrite, Listenable, 
         encode_bool,
     );
 
+/// The `AudioObjectID`s of the objects the device owns on one side
+///
+/// Provide the class IDs to filter by as the qualifier
+/// An empty list returns every owned object
+///
+/// Input scoped
+pub const DEVICE_INPUT_OWNED_OBJECTS: Property<
+    Vec<AudioObjectID>,
+    Device,
+    ReadOnly,
+    Listenable,
+    NeedQualifier<Vec<u32>>,
+> = Property::new(
+    address(
+        kAudioObjectPropertyOwnedObjects,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_vec_audio_object_id,
+    encode_vec_u32,
+);
+
+/// The `AudioObjectID`s of the objects the device owns on one side
+///
+/// Provide the class IDs to filter by as the qualifier
+/// An empty list returns every owned object
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_OWNED_OBJECTS: Property<
+    Vec<AudioObjectID>,
+    Device,
+    ReadOnly,
+    Listenable,
+    NeedQualifier<Vec<u32>>,
+> = Property::new(
+    address(
+        kAudioObjectPropertyOwnedObjects,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_vec_audio_object_id,
+    encode_vec_u32,
+);
+
+/// The `AudioObjectID`s of every stream on the device, input and output
+///
+/// Listen to know when stream IDs you have kept are no longer valid
+pub const DEVICE_STREAMS: Property<Vec<AudioObjectID>, Device, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeGlobal),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// The channel layout the device prefers
+///
+/// Most devices only answer the scoped variants
+///
+/// Global scoped
+pub const DEVICE_PREFERRED_CHANNEL_LAYOUT: Property<
+    ChannelLayout,
+    Device,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyPreferredChannelLayout,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_channel_layout,
+    encode_channel_layout,
+);
+
+/// Which streams an I/O proc uses
+///
+/// A stream marked as unused reaches the I/O proc as a null buffer
+/// Read it with `translate`, passing a value that names the I/O proc
+/// The value must cover every stream of that direction
+///
+/// Input scoped
+pub const DEVICE_INPUT_IO_PROC_STREAM_USAGE: Property<
+    IOProcStreamUsage,
+    Device,
+    ReadWrite,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyIOProcStreamUsage,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_io_proc_stream_usage,
+    encode_io_proc_stream_usage,
+);
+
+/// Which streams an I/O proc uses
+///
+/// A stream marked as unused reaches the I/O proc as a null buffer
+/// Read it with `translate`, passing a value that names the I/O proc
+/// The value must cover every stream of that direction
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_IO_PROC_STREAM_USAGE: Property<
+    IOProcStreamUsage,
+    Device,
+    ReadWrite,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyIOProcStreamUsage,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_io_proc_stream_usage,
+    encode_io_proc_stream_usage,
+);
+
+/// The OS workgroup the device's I/O thread belongs to
+///
+/// Join it from your own realtime threads so the system schedules them
+/// against the same deadline
+pub const DEVICE_IO_THREAD_OS_WORKGROUP: Property<OSWorkgroup, Device, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioDevicePropertyIOThreadOSWorkgroup,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_os_workgroup,
+        encode_os_workgroup,
+    );
+
+/// Whether the system zeroes out this process's audio on the device
+///
+/// Doesn't apply to aggregate devices
+///
+/// Global scoped
+pub const DEVICE_GLOBAL_PROCESS_MUTE: Property<bool, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioDevicePropertyProcessMute,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the system zeroes out this process's audio on the device
+///
+/// Doesn't apply to aggregate devices
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_PROCESS_MUTE: Property<bool, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioDevicePropertyProcessMute,
+            kAudioObjectPropertyScopeOutput,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether voice activity detection runs on the device's input
+///
+/// Works with a process mute, but not with a hardware mute
+///
+/// Global scoped
+pub const DEVICE_GLOBAL_VOICE_ACTIVITY_DETECTION_ENABLE: Property<
+    bool,
+    Device,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyVoiceActivityDetectionEnable,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether a voice is currently detected
+///
+/// Always `false` while input isn't running or detection is disabled
+/// Listen for changes instead of polling
+///
+/// Global scoped
+pub const DEVICE_GLOBAL_VOICE_ACTIVITY_DETECTION_STATE: Property<
+    bool,
+    Device,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyVoiceActivityDetectionState,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The UID of the output device to use as the echo cancellation reference
+/// (macOS 27.0+)
+///
+/// Applies when this input device is used with voice activity detection
+/// The system default output is used when it isn't set
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUGGESTED_REFERENCE_DEVICE: Property<
+    String,
+    Device,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertySuggestedReferenceDevice,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// The overall volume of the device, from `0.0` to `1.0`
+///
+/// Controls the main volume where the device has one, and otherwise moves the
+/// preferred channels together while keeping their balance
+///
+/// Input scoped
+pub const DEVICE_INPUT_VIRTUAL_MAIN_VOLUME: Property<f32, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            kAudioObjectPropertyScopeInput,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The overall volume of the device, from `0.0` to `1.0`
+///
+/// Controls the main volume where the device has one, and otherwise moves the
+/// preferred channels together while keeping their balance
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_VIRTUAL_MAIN_VOLUME: Property<f32, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            kAudioObjectPropertyScopeOutput,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The stereo balance of the device, from `0.0` (left) to `1.0` (right)
+///
+/// `0.5` gives both channels equal power
+/// Only present on devices with a volume control for each channel
+///
+/// Input scoped
+pub const DEVICE_INPUT_VIRTUAL_MAIN_BALANCE: Property<f32, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioHardwareServiceDeviceProperty_VirtualMainBalance,
+            kAudioObjectPropertyScopeInput,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The stereo balance of the device, from `0.0` (left) to `1.0` (right)
+///
+/// `0.5` gives both channels equal power
+/// Only present on devices with a volume control for each channel
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_VIRTUAL_MAIN_BALANCE: Property<
+    f32,
+    Device,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioHardwareServiceDeviceProperty_VirtualMainBalance,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Known(size_of::<f32>() as u32),
+    read_f32,
+    encode_f32,
+);
+
+/// Whether phantom power is enabled on the channel
+///
+/// Provide the channel as the element
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_PHANTOM_POWER: Property<bool, Device, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(
+            kAudioDevicePropertyPhantomPower,
+            kAudioObjectPropertyScopeOutput,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The volume of the LFE channel, from `0.0` to `1.0`
+///
+/// Provide the channel as the element
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUB_VOLUME_SCALAR: Property<
+    f32,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertySubVolumeScalar,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<f32>() as u32),
+    read_f32,
+    encode_f32,
+);
+
+/// The volume of the LFE channel in dB
+///
+/// Provide the channel as the element
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUB_VOLUME_DECIBELS: Property<
+    f32,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertySubVolumeDecibels,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<f32>() as u32),
+    read_f32,
+    encode_f32,
+);
+
+/// The dB range of the LFE channel's volume
+///
+/// Provide the channel as the element
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUB_VOLUME_RANGE_DECIBELS: Property<
+    DBRange,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertySubVolumeRangeDecibels,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<AudioValueRange>() as u32),
+    read_db_range,
+    encode_db_range,
+);
+
+/// Converts an LFE volume scalar to dB
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the scalar to convert
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUB_VOLUME_SCALAR_TO_DECIBELS: Property<
+    f32,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertySubVolumeScalarToDecibels,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<f32>() as u32),
+    read_f32,
+    encode_f32,
+);
+
+/// Converts an LFE volume in dB to a scalar
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the dB value to convert
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUB_VOLUME_DECIBELS_TO_SCALAR: Property<
+    f32,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertySubVolumeDecibelsToScalar,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<f32>() as u32),
+    read_f32,
+    encode_f32,
+);
+
+/// Whether the LFE channel is muted
+///
+/// Provide the channel as the element
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUB_MUTE: Property<bool, Device, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioDevicePropertySubMute, kAudioObjectPropertyScopeInput),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The curve the HAL uses to convert between dB and scalar volumes
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio, with no replacement
+///
+/// Input scoped
+pub const DEVICE_INPUT_VOLUME_TRANSFER_FUNCTION: Property<
+    VolumeTransferFunction,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyVolumeDecibelsToScalarTransferFunction,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_volume_transfer_function,
+    encode_volume_transfer_function,
+);
+
+/// The curve the HAL uses to convert between dB and scalar volumes
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio, with no replacement
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_VOLUME_TRANSFER_FUNCTION: Property<
+    VolumeTransferFunction,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyVolumeDecibelsToScalarTransferFunction,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_volume_transfer_function,
+    encode_volume_transfer_function,
+);
+
+/// The curve the HAL uses to convert between dB and scalar play-through
+/// volumes
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const DEVICE_PLAY_THRU_VOLUME_TRANSFER_FUNCTION: Property<
+    VolumeTransferFunction,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyPlayThruVolumeDecibelsToScalarTransferFunction,
+        kAudioObjectPropertyScopePlayThrough,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_volume_transfer_function,
+    encode_volume_transfer_function,
+);
+
+/// The curve the HAL uses to convert between dB and scalar LFE volumes
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio, with no replacement
+///
+/// Input scoped
+pub const DEVICE_INPUT_SUB_VOLUME_TRANSFER_FUNCTION: Property<
+    VolumeTransferFunction,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertySubVolumeDecibelsToScalarTransferFunction,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_volume_transfer_function,
+    encode_volume_transfer_function,
+);
+
+/// The curve the HAL uses to convert between dB and scalar LFE volumes
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio, with no replacement
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_SUB_VOLUME_TRANSFER_FUNCTION: Property<
+    VolumeTransferFunction,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertySubVolumeDecibelsToScalarTransferFunction,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_volume_transfer_function,
+    encode_volume_transfer_function,
+);
+
+/// Whether the device claims ownership of an attached iSub
+///
+/// Only on built-in devices and USB devices using the class compliant driver
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const DEVICE_DRIVER_SHOULD_OWN_ISUB: Property<bool, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioDevicePropertyDriverShouldOwniSub,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The name of the device as a C string
+///
+/// Deprecated by CoreAudio: use `DEVICE_NAME` instead
+pub const DEVICE_NAME_C_STRING: Property<String, Device, ReadOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioDevicePropertyDeviceName,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_c_string,
+    encode_c_string,
+);
+
+/// The manufacturer of the device as a C string
+///
+/// Deprecated by CoreAudio: use `OBJECT_MANUFACTURER` instead
+pub const DEVICE_MANUFACTURER_C_STRING: Property<String, Device, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioDevicePropertyDeviceManufacturer,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_c_string,
+        encode_c_string,
+    );
+
+/// The buffers registered for reading input with `AudioDeviceRead`
+///
+/// Writing registers the buffers and reading unregisters them
+///
+/// Deprecated by CoreAudio: aggregate devices replace `AudioDeviceRead`
+///
+/// Input scoped
+pub const DEVICE_INPUT_REGISTER_BUFFER_LIST: Property<
+    RegisteredBufferList,
+    Device,
+    ReadWrite,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyRegisterBufferList,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_registered_buffer_list,
+    encode_registered_buffer_list,
+);
+
+/// The buffers registered for reading input with `AudioDeviceRead`
+///
+/// Writing registers the buffers and reading unregisters them
+///
+/// Deprecated by CoreAudio: aggregate devices replace `AudioDeviceRead`
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_REGISTER_BUFFER_LIST: Property<
+    RegisteredBufferList,
+    Device,
+    ReadWrite,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyRegisterBufferList,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_registered_buffer_list,
+    encode_registered_buffer_list,
+);
+
+/// The size in bytes of the I/O buffer for the stream containing the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_BUFFER_FRAME_SIZE` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_BUFFER_SIZE: Property<u32, Device, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(
+            kAudioDevicePropertyBufferSize,
+            kAudioObjectPropertyScopeInput,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The size in bytes of the I/O buffer for the stream containing the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_BUFFER_FRAME_SIZE` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_BUFFER_SIZE: Property<u32, Device, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(
+            kAudioDevicePropertyBufferSize,
+            kAudioObjectPropertyScopeOutput,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The smallest and largest I/O buffer, in bytes, for the stream containing
+/// the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_BUFFER_FRAME_SIZE_RANGE` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_BUFFER_SIZE_RANGE: Property<
+    BufferByteSizeRange,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyBufferSizeRange,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_buffer_byte_size_range,
+    encode_buffer_byte_size_range,
+);
+
+/// The smallest and largest I/O buffer, in bytes, for the stream containing
+/// the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_BUFFER_FRAME_SIZE_RANGE` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_BUFFER_SIZE_RANGE: Property<
+    BufferByteSizeRange,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyBufferSizeRange,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_buffer_byte_size_range,
+    encode_buffer_byte_size_range,
+);
+
+/// The name of the channel as a C string
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_INPUT_ELEMENT_NAME` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_CHANNEL_NAME_C_STRING: Property<
+    String,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelName,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_c_string,
+    encode_c_string,
+);
+
+/// The name of the channel as a C string
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_OUTPUT_ELEMENT_NAME` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_CHANNEL_NAME_C_STRING: Property<
+    String,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelName,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_c_string,
+    encode_c_string,
+);
+
+/// The category name of the channel as a C string
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_INPUT_ELEMENT_CATEGORY_NAME` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_CHANNEL_CATEGORY_NAME_C_STRING: Property<
+    String,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelCategoryName,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_c_string,
+    encode_c_string,
+);
+
+/// The category name of the channel as a C string
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_OUTPUT_ELEMENT_CATEGORY_NAME` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_CHANNEL_CATEGORY_NAME_C_STRING: Property<
+    String,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelCategoryName,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_c_string,
+    encode_c_string,
+);
+
+/// The number name of the channel as a C string
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_INPUT_ELEMENT_NUMBER_NAME` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_CHANNEL_NUMBER_NAME_C_STRING: Property<
+    String,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelNumberName,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_c_string,
+    encode_c_string,
+);
+
+/// The number name of the channel as a C string
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `DEVICE_OUTPUT_ELEMENT_NUMBER_NAME` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_CHANNEL_NUMBER_NAME_C_STRING: Property<
+    String,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelNumberName,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_c_string,
+    encode_c_string,
+);
+
+/// Whether the device can mix audio from several processes
+///
+/// `false` means all I/O is done in each stream's physical format
+///
+/// Deprecated by CoreAudio: the stream's format flags say whether it mixes
+pub const DEVICE_SUPPORTS_MIXING: Property<bool, Device, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioDevicePropertySupportsMixing,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The format of the stream containing the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `STREAM_VIRTUAL_FORMAT` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_STREAM_FORMAT: Property<
+    StreamDescription,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormat,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The format of the stream containing the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `STREAM_VIRTUAL_FORMAT` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_STREAM_FORMAT: Property<
+    StreamDescription,
+    Device,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormat,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The formats available to the stream containing the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_VIRTUAL_FORMATS` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_STREAM_FORMATS: Property<
+    Vec<StreamDescription>,
+    Device,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormats,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_vec_stream_description,
+    encode_vec_stream_description,
+);
+
+/// The formats available to the stream containing the channel
+///
+/// Provide the channel as the element
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_VIRTUAL_FORMATS` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_STREAM_FORMATS: Property<
+    Vec<StreamDescription>,
+    Device,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormats,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_vec_stream_description,
+    encode_vec_stream_description,
+);
+
+/// Checks whether the stream containing the channel supports a format
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the format to check
+/// Fields set to `0` are ignored, and an unsupported format returns an error
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_VIRTUAL_FORMATS` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_STREAM_FORMAT_SUPPORTED: Property<
+    StreamDescription,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormatSupported,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// Checks whether the stream containing the channel supports a format
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the format to check
+/// Fields set to `0` are ignored, and an unsupported format returns an error
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_VIRTUAL_FORMATS` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_STREAM_FORMAT_SUPPORTED: Property<
+    StreamDescription,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormatSupported,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The closest format the stream containing the channel has to another
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the format to match
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_VIRTUAL_FORMATS` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_STREAM_FORMAT_MATCH: Property<
+    StreamDescription,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormatMatch,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The closest format the stream containing the channel has to another
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the format to match
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_VIRTUAL_FORMATS` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_STREAM_FORMAT_MATCH: Property<
+    StreamDescription,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyStreamFormatMatch,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The name of a data source as a C string, looked up by its ID
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_INPUT_DATA_SOURCE_NAME` instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_DATA_SOURCE_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyDataSourceNameForID,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
+/// The name of a data source as a C string, looked up by its ID
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_OUTPUT_DATA_SOURCE_NAME` instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_DATA_SOURCE_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyDataSourceNameForID,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
+/// The name of a clock source as a C string, looked up by its ID
+///
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_CLOCK_SOURCE_NAME` instead
+pub const DEVICE_CLOCK_SOURCE_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyClockSourceNameForID,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
+/// The name of a play-through destination as a C string, looked up by its ID
+///
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_PLAY_THRU_DESTINATION_NAME` instead
+pub const DEVICE_PLAY_THRU_DESTINATION_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioDevicePropertyPlayThruDestinationNameForID,
+        kAudioObjectPropertyScopePlayThrough,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
+/// The name of a nominal line level as a C string, looked up by its ID
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME`
+/// instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelNominalLineLevelNameForID,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
+/// The name of a nominal line level as a C string, looked up by its ID
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME`
+/// instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_CHANNEL_NOMINAL_LINE_LEVEL_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyChannelNominalLineLevelNameForID,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
+/// The name of a high pass filter setting as a C string, looked up by its ID
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_INPUT_HIGH_PASS_FILTER_SETTING_NAME`
+/// instead
+///
+/// Input scoped
+pub const DEVICE_INPUT_HIGH_PASS_FILTER_SETTING_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyHighPassFilterSettingNameForID,
+        kAudioObjectPropertyScopeInput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
+/// The name of a high pass filter setting as a C string, looked up by its ID
+///
+/// Provide the channel as the element
+/// Use with `translate`, passing the ID
+///
+/// Deprecated by CoreAudio: use `DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTING_NAME`
+/// instead
+///
+/// Output scoped
+pub const DEVICE_OUTPUT_HIGH_PASS_FILTER_SETTING_NAME_C_STRING: Property<
+    ValueTranslation<u32, String>,
+    Device,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioDevicePropertyHighPassFilterSettingNameForID,
+        kAudioObjectPropertyScopeOutput,
+    ),
+    PropertySize::Unknown,
+    read_id_to_c_string_translation,
+    encode_id_to_c_string_translation,
+);
+
 // ---- Aggregate device constants ----
 // Properties of aggregate devices, such as `DeviceAggregateDevice`
 
@@ -3469,6 +5036,118 @@ pub const AGGREGATE_SUB_TAP_LIST: Property<
     encode_vec_u32,
 );
 
+/// The dictionary describing what the aggregate is made of
+///
+/// Uses the same keys as creating an aggregate device
+pub const AGGREGATE_COMPOSITION: Property<PropertyList, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioAggregateDevicePropertyComposition,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_dictionary,
+        encode_dictionary,
+    );
+
+// ---- Sub-device constants ----
+// Properties of the sub-device objects an aggregate device owns, found by
+// filtering `OBJECT_OWNED_OBJECTS` to the class `asub`
+
+/// The number of frames added to the latency compensation of the sub-device
+///
+/// Negative values subtract from it
+pub const SUB_DEVICE_EXTRA_LATENCY: Property<f64, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioSubDevicePropertyExtraLatency,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_f64,
+        encode_f64,
+    );
+
+/// Whether the sub-device is drift corrected to the aggregate's clock
+pub const SUB_DEVICE_DRIFT_COMPENSATION: Property<bool, Device, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioSubDevicePropertyDriftCompensation,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The quality of the drift correction, from `0` to `128`
+///
+/// Higher values sound better and use more CPU
+pub const SUB_DEVICE_DRIFT_COMPENSATION_QUALITY: Property<
+    u32,
+    Device,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioSubDevicePropertyDriftCompensationQuality,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+// ---- Sub-tap constants ----
+// Properties of the taps inside an aggregate device, listed by
+// `AGGREGATE_SUB_TAP_LIST`
+
+/// The number of frames added to the latency compensation of the sub-tap
+///
+/// Negative values subtract from it
+pub const SUB_TAP_EXTRA_LATENCY: Property<f64, SubTap, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioSubTapPropertyExtraLatency,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_f64,
+        encode_f64,
+    );
+
+/// Whether the sub-tap is drift corrected to the aggregate's clock
+pub const SUB_TAP_DRIFT_COMPENSATION: Property<bool, SubTap, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioSubTapPropertyDriftCompensation,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The quality of the drift correction, from `0` to `128`
+///
+/// Higher values sound better and use more CPU
+pub const SUB_TAP_DRIFT_COMPENSATION_QUALITY: Property<
+    u32,
+    SubTap,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioSubTapPropertyDriftCompensationQuality,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
 // ---- End point device constants ----
 // Properties of end point devices, which a transport manager creates
 
@@ -3495,6 +5174,18 @@ pub const END_POINT_IS_PRIVATE: Property<i32, Device, ReadOnly, Silent, NoExtra>
     read_i32,
     encode_i32,
 );
+
+/// The dictionary describing what the end point device is made of
+pub const END_POINT_COMPOSITION: Property<PropertyList, Device, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioEndPointDevicePropertyComposition,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_dictionary,
+        encode_dictionary,
+    );
 
 // ---- Stream constants ----
 
@@ -3673,6 +5364,68 @@ pub const STREAM_LATENCY: Property<u32, Stream, ReadOnly, Listenable, NoExtra> =
     PropertySize::Known(size_of::<u32>() as u32),
     read_u32,
     encode_u32,
+);
+
+/// The physical formats available to the stream
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_PHYSICAL_FORMATS` instead
+pub const STREAM_PHYSICAL_FORMATS: Property<
+    Vec<StreamDescription>,
+    Stream,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioStreamPropertyPhysicalFormats,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_vec_stream_description,
+    encode_vec_stream_description,
+);
+
+/// Checks whether the stream supports a physical format
+///
+/// Use with `translate`, passing the format to check
+/// Fields set to `0` are ignored, and an unsupported format returns an error
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_PHYSICAL_FORMATS` instead
+pub const STREAM_PHYSICAL_FORMAT_SUPPORTED: Property<
+    StreamDescription,
+    Stream,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioStreamPropertyPhysicalFormatSupported,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The closest physical format the stream has to another
+///
+/// Use with `translate`, passing the format to match
+///
+/// Deprecated by CoreAudio: use `STREAM_AVAILABLE_PHYSICAL_FORMATS` instead
+pub const STREAM_PHYSICAL_FORMAT_MATCH: Property<
+    StreamDescription,
+    Stream,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioStreamPropertyPhysicalFormatMatch,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
 );
 
 // ---- System constants ----
@@ -4051,21 +5804,18 @@ pub const SYSTEM_MIX_STEREO_TO_MONO: Property<bool, System, ReadWrite, Silent, N
         encode_bool,
     );
 
-/// Whether this process has elevated privileges over the HAL
+/// Whether this process contains the main instance of the HAL
 ///
-/// The HAL master can perform configuration operations that other processes
-/// cannot
-/// Deprecated in macOS 12 in favour of `kAudioHardwarePropertyProcessIsMain`
-pub const SYSTEM_PROCESS_IS_MASTER: Property<bool, System, ReadOnly, Silent, NoExtra> =
-    Property::new(
-        address(
-            kAudioHardwarePropertyProcessIsMain,
-            kAudioObjectPropertyScopeGlobal,
-        ),
-        PropertySize::Known(size_of::<u32>() as u32),
-        read_bool,
-        encode_bool,
-    );
+/// Plug-ins only save and restore their devices' settings in the main instance
+pub const SYSTEM_PROCESS_IS_MAIN: Property<bool, System, ReadOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioHardwarePropertyProcessIsMain,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
 
 /// Write-only property that broadcasts a user-identity-changed notification system-wide
 ///
@@ -4073,14 +5823,14 @@ pub const SYSTEM_PROCESS_IS_MASTER: Property<bool, System, ReadOnly, Silent, NoE
 /// changed — for example after fast-user switching — allowing them to refresh
 /// any user-specific audio state
 /// Listen to receive these notifications from other processes
-pub const SYSTEM_USER_ID_CHANGED: Property<u32, System, ReadWrite, Listenable, NoExtra> =
+pub const SYSTEM_USER_ID_CHANGED: Property<u32, System, WriteOnly, Listenable, NoExtra> =
     Property::new(
         address(
             kAudioHardwarePropertyUserIDChanged,
             kAudioObjectPropertyScopeGlobal,
         ),
         PropertySize::Known(size_of::<u32>() as u32),
-        read_u32,
+        read_write_only,
         encode_u32,
     );
 
@@ -4187,6 +5937,191 @@ pub const SYSTEM_SERVICE_RESTARTED: Property<u32, System, ReadOnly, Listenable, 
         read_u32,
         encode_u32,
     );
+
+/// Whether this process contains the main instance of the HAL
+///
+/// Reads the older `mast` selector
+///
+/// Deprecated by CoreAudio: use `SYSTEM_PROCESS_IS_MAIN` instead
+#[allow(deprecated)]
+pub const SYSTEM_PROCESS_IS_MASTER: Property<bool, System, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioHardwarePropertyProcessIsMaster,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The run loop the HAL delivers its notifications on
+///
+/// Write `None` to let the HAL use a thread of its own
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const SYSTEM_RUN_LOOP: Property<Option<CFRunLoop>, System, ReadWrite, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioHardwarePropertyRunLoop,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_run_loop,
+        encode_run_loop,
+    );
+
+/// Finds a device by its UID
+///
+/// Use with `translate`, passing the UID
+/// The ID is `0` when no device matches
+///
+/// Deprecated by CoreAudio: use `SYSTEM_TRANSLATE_UID_TO_DEVICE` instead
+pub const SYSTEM_DEVICE_FOR_UID: Property<
+    ValueTranslation<String, AudioObjectID>,
+    System,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioHardwarePropertyDeviceForUID,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_string_to_id_translation,
+    encode_string_to_id_translation,
+);
+
+/// Finds a plug-in by its bundle ID
+///
+/// Use with `translate`, passing the bundle ID
+/// The ID is `0` when no plug-in matches
+///
+/// Deprecated by CoreAudio: use `SYSTEM_TRANSLATE_BUNDLE_ID_TO_PLUGIN` instead
+pub const SYSTEM_PLUGIN_FOR_BUNDLE_ID: Property<
+    ValueTranslation<String, AudioObjectID>,
+    System,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioHardwarePropertyPlugInForBundleID,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_string_to_id_translation,
+    encode_string_to_id_translation,
+);
+
+/// The volume of the boot chime, from `0.0` to `1.0`
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const SYSTEM_BOOT_CHIME_VOLUME_SCALAR: Property<f32, System, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioHardwarePropertyBootChimeVolumeScalar,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The volume of the boot chime in dB
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const SYSTEM_BOOT_CHIME_VOLUME_DECIBELS: Property<f32, System, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioHardwarePropertyBootChimeVolumeDecibels,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The dB range of the boot chime's volume
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const SYSTEM_BOOT_CHIME_VOLUME_RANGE_DECIBELS: Property<
+    DBRange,
+    System,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioHardwarePropertyBootChimeVolumeRangeDecibels,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioValueRange>() as u32),
+    read_db_range,
+    encode_db_range,
+);
+
+/// Converts a boot chime volume scalar to dB
+///
+/// Use with `translate`, passing the scalar to convert
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const SYSTEM_BOOT_CHIME_VOLUME_SCALAR_TO_DECIBELS: Property<
+    f32,
+    System,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioHardwarePropertyBootChimeVolumeScalarToDecibels,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<f32>() as u32),
+    read_f32,
+    encode_f32,
+);
+
+/// Converts a boot chime volume in dB to a scalar
+///
+/// Use with `translate`, passing the dB value to convert
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const SYSTEM_BOOT_CHIME_VOLUME_DECIBELS_TO_SCALAR: Property<
+    f32,
+    System,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioHardwarePropertyBootChimeVolumeDecibelsToScalar,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<f32>() as u32),
+    read_f32,
+    encode_f32,
+);
+
+/// The curve the HAL uses to convert between dB and scalar boot chime volumes
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const SYSTEM_BOOT_CHIME_VOLUME_TRANSFER_FUNCTION: Property<
+    VolumeTransferFunction,
+    System,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioHardwarePropertyBootChimeVolumeDecibelsToScalarTransferFunction,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_volume_transfer_function,
+    encode_volume_transfer_function,
+);
 
 // ---- Process constants ----
 // Every process that has used CoreAudio has a process object (macOS 14.2+),
@@ -4319,4 +6254,3953 @@ pub const TAP_FORMAT: Property<StreamDescription, Tap, ReadOnly, Listenable, NoE
         PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
         read_stream_description,
         encode_stream_description,
+    );
+
+/// The description the tap was created from
+///
+/// Write a new one to change what an existing tap captures
+///
+/// Needs the `process-tap` feature
+#[cfg(feature = "process-tap")]
+pub const TAP_DESCRIPTION: Property<TapDescription, Tap, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioTapPropertyDescription,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_tap_description,
+        encode_tap_description,
+    );
+
+// ---- Box constants ----
+// Properties of audio boxes, listed by `SYSTEM_BOX_LIST`
+
+/// The UID of the box
+///
+/// Stays the same across reboots
+pub const BOX_UID: Property<String, AudioBox, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioBoxPropertyBoxUID, kAudioObjectPropertyScopeGlobal),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// How the box is connected to the system
+pub const BOX_TRANSPORT_TYPE: Property<TransportType, AudioBox, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioBoxPropertyTransportType,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_transport_type,
+        encode_transport_type,
+    );
+
+/// Whether the box supports audio
+pub const BOX_HAS_AUDIO: Property<bool, AudioBox, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioBoxPropertyHasAudio, kAudioObjectPropertyScopeGlobal),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether the box supports video
+pub const BOX_HAS_VIDEO: Property<bool, AudioBox, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioBoxPropertyHasVideo, kAudioObjectPropertyScopeGlobal),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether the box supports MIDI
+pub const BOX_HAS_MIDI: Property<bool, AudioBox, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioBoxPropertyHasMIDI, kAudioObjectPropertyScopeGlobal),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether the box needs authentication before it can be used
+pub const BOX_IS_PROTECTED: Property<bool, AudioBox, ReadOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioBoxPropertyIsProtected,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether the contents of the box are available to the system
+///
+/// Write `true` to acquire the box and `false` to release it
+/// Some boxes don't allow writing
+pub const BOX_ACQUIRED: Property<bool, AudioBox, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioBoxPropertyAcquired, kAudioObjectPropertyScopeGlobal),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The `OSStatus` explaining why acquiring the box failed
+///
+/// Mostly useful to listen to
+pub const BOX_ACQUISITION_FAILED: Property<i32, AudioBox, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioBoxPropertyAcquisitionFailed,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<i32>() as u32),
+        read_i32,
+        encode_i32,
+    );
+
+/// The `AudioObjectID`s of the devices that came from the box
+///
+/// Empty until the box is acquired
+pub const BOX_DEVICE_LIST: Property<Vec<AudioObjectID>, AudioBox, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioBoxPropertyDeviceList, kAudioObjectPropertyScopeGlobal),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// The `AudioObjectID`s of the clock devices that came from the box
+///
+/// Empty until the box is acquired
+pub const BOX_CLOCK_DEVICE_LIST: Property<
+    Vec<AudioObjectID>,
+    AudioBox,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioBoxPropertyClockDeviceList,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_vec_audio_object_id,
+    encode_vec_u32,
+);
+
+// ---- Clock device constants ----
+// Properties of clock devices, listed by `SYSTEM_CLOCK_DEVICE_LIST`
+
+/// The UID of the clock device
+///
+/// Stays the same across reboots
+pub const CLOCK_UID: Property<String, Clock, ReadOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioClockDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// How the clock device is connected to the system
+pub const CLOCK_TRANSPORT_TYPE: Property<TransportType, Clock, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioClockDevicePropertyTransportType,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_transport_type,
+        encode_transport_type,
+    );
+
+/// The clock domain the clock device belongs to
+///
+/// Devices sharing a domain can be synchronised in hardware
+/// `0` means the domain is unknown, and never matches another device
+pub const CLOCK_DOMAIN: Property<u32, Clock, ReadOnly, Listenable, NoExtra> = Property::new(
+    address(
+        kAudioClockDevicePropertyClockDomain,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// Whether the clock device is ready and available
+pub const CLOCK_IS_ALIVE: Property<bool, Clock, ReadOnly, Listenable, NoExtra> = Property::new(
+    address(
+        kAudioClockDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether the clock device is providing times
+///
+/// Notifications usually arrive on the clock device's I/O thread
+pub const CLOCK_IS_RUNNING: Property<bool, Clock, ReadOnly, Listenable, NoExtra> = Property::new(
+    address(
+        kAudioClockDevicePropertyDeviceIsRunning,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The latency of the clock device in frames
+pub const CLOCK_LATENCY: Property<u32, Clock, ReadOnly, Listenable, NoExtra> = Property::new(
+    address(
+        kAudioClockDevicePropertyLatency,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// The `AudioObjectID`s of the controls on the clock device
+///
+/// Listen to know when control IDs you have kept are no longer valid
+pub const CLOCK_CONTROL_LIST: Property<Vec<AudioObjectID>, Clock, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioClockDevicePropertyControlList,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// The nominal sample rate of the clock device
+pub const CLOCK_NOMINAL_SAMPLE_RATE: Property<f64, Clock, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioClockDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_f64,
+        encode_f64,
+    );
+
+/// The nominal sample rates the clock device supports
+pub const CLOCK_AVAILABLE_SAMPLE_RATES: Property<
+    Vec<SampleRateRange>,
+    Clock,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioClockDevicePropertyAvailableNominalSampleRates,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_vec_sample_rate_range,
+    encode_vec_sample_rate_range,
+);
+
+// ---- Plug-in constants ----
+// Properties of HAL plug-ins, listed by `SYSTEM_PLUGIN_LIST`
+
+/// The bundle ID of the plug-in
+pub const PLUGIN_BUNDLE_ID: Property<String, Plugin, ReadOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioPlugInPropertyBundleID,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// The `AudioObjectID`s of the devices the plug-in provides
+pub const PLUGIN_DEVICE_LIST: Property<Vec<AudioObjectID>, Plugin, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioPlugInPropertyDeviceList,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// Finds one of the plug-in's devices by its UID
+///
+/// Provide the UID as the qualifier
+/// The ID is `0` when nothing matches
+pub const PLUGIN_TRANSLATE_UID_TO_DEVICE: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NeedQualifier<String>,
+> = Property::new(
+    address(
+        kAudioPlugInPropertyTranslateUIDToDevice,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+/// The `AudioObjectID`s of the boxes the plug-in provides
+pub const PLUGIN_BOX_LIST: Property<Vec<AudioObjectID>, Plugin, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioPlugInPropertyBoxList, kAudioObjectPropertyScopeGlobal),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// Finds one of the plug-in's boxes by its UID
+///
+/// Provide the UID as the qualifier
+/// The ID is `0` when nothing matches
+pub const PLUGIN_TRANSLATE_UID_TO_BOX: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NeedQualifier<String>,
+> = Property::new(
+    address(
+        kAudioPlugInPropertyTranslateUIDToBox,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+/// The `AudioObjectID`s of the clock devices the plug-in provides
+pub const PLUGIN_CLOCK_DEVICE_LIST: Property<
+    Vec<AudioObjectID>,
+    Plugin,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioPlugInPropertyClockDeviceList,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_vec_audio_object_id,
+    encode_vec_u32,
+);
+
+/// Finds one of the plug-in's clock devices by its UID
+///
+/// Provide the UID as the qualifier
+/// The ID is `0` when nothing matches
+pub const PLUGIN_TRANSLATE_UID_TO_CLOCK_DEVICE: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NeedQualifier<String>,
+> = Property::new(
+    address(
+        kAudioPlugInPropertyTranslateUIDToClockDevice,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+/// The path of the plug-in's resource bundle
+///
+/// Relative to the plug-in's own bundle
+pub const PLUGIN_RESOURCE_BUNDLE: Property<String, Plugin, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioPlugInPropertyResourceBundle,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// Creates an aggregate device and returns its `AudioObjectID`
+///
+/// Reading this is what creates the device
+/// Provide the dictionary describing the aggregate as the qualifier
+pub const PLUGIN_CREATE_AGGREGATE_DEVICE: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NeedQualifier<PropertyList>,
+> = Property::new(
+    address(
+        kAudioPlugInCreateAggregateDevice,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+/// Destroys an aggregate device
+///
+/// Use with `translate`, passing the `AudioObjectID` of the aggregate
+/// The device may outlive the call by a moment
+pub const PLUGIN_DESTROY_AGGREGATE_DEVICE: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioPlugInDestroyAggregateDevice,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+// ---- Transport manager constants ----
+// Properties of transport managers, which are plug-ins that create end point
+// devices, listed by `SYSTEM_TRANSPORT_MANAGER_LIST`
+
+/// The `AudioObjectID`s of the end points the transport manager provides
+pub const TRANSPORT_MANAGER_END_POINT_LIST: Property<
+    Vec<AudioObjectID>,
+    Plugin,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioTransportManagerPropertyEndPointList,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_vec_audio_object_id,
+    encode_vec_u32,
+);
+
+/// Finds one of the transport manager's end points by its UID
+///
+/// Provide the UID as the qualifier
+/// The ID is `0` when nothing matches
+pub const TRANSPORT_MANAGER_TRANSLATE_UID_TO_END_POINT: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NeedQualifier<String>,
+> = Property::new(
+    address(
+        kAudioTransportManagerPropertyTranslateUIDToEndPoint,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+/// The kind of connection the transport manager handles
+pub const TRANSPORT_MANAGER_TRANSPORT_TYPE: Property<
+    TransportType,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioTransportManagerPropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_transport_type,
+    encode_transport_type,
+);
+
+/// Creates an end point device and returns its `AudioObjectID`
+///
+/// Reading this is what creates the device
+/// Provide the dictionary describing the device as the qualifier
+pub const TRANSPORT_MANAGER_CREATE_END_POINT_DEVICE: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NeedQualifier<PropertyList>,
+> = Property::new(
+    address(
+        kAudioTransportManagerCreateEndPointDevice,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+/// Destroys an end point device
+///
+/// Use with `translate`, passing the `AudioObjectID` of the device
+pub const TRANSPORT_MANAGER_DESTROY_END_POINT_DEVICE: Property<
+    AudioObjectID,
+    Plugin,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioTransportManagerDestroyEndPointDevice,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+// ---- Control constants ----
+// Properties of control objects, listed by `DEVICE_CONTROL_LIST`
+// `OBJECT_CLASS` says which kind a control is
+
+/// The scope of the owning device that the control applies to
+///
+/// Play-through controls use a scope that `Scope` doesn't have yet
+pub const CONTROL_SCOPE: Property<Scope, Control, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioControlPropertyScope, kAudioObjectPropertyScopeGlobal),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_property_scope,
+    encode_property_scope,
+);
+
+/// The element of the owning device that the control applies to
+pub const CONTROL_ELEMENT: Property<u32, Control, ReadOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioControlPropertyElement,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// Tells apart controls of the same class that control different things
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const CONTROL_VARIANT: Property<u32, Control, ReadOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioControlPropertyVariant,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// The value of a slider control
+///
+/// Some sliders don't allow writing
+pub const SLIDER_CONTROL_VALUE: Property<u32, Control, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioSliderControlPropertyValue,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The smallest and largest value a slider control can take
+pub const SLIDER_CONTROL_RANGE: Property<SliderRange, Control, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioSliderControlPropertyRange,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_slider_range,
+        encode_slider_range,
+    );
+
+/// The value of a level control, from `0.0` to `1.0`
+///
+/// Writing picks the closest value the hardware has
+pub const LEVEL_CONTROL_SCALAR: Property<f32, Control, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioLevelControlPropertyScalarValue,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The value of a level control in dB
+///
+/// Writing picks the closest value the hardware has
+pub const LEVEL_CONTROL_DECIBELS: Property<f32, Control, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioLevelControlPropertyDecibelValue,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The dB range of a level control
+pub const LEVEL_CONTROL_RANGE_DECIBELS: Property<DBRange, Control, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioLevelControlPropertyDecibelRange,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<AudioValueRange>() as u32),
+        read_db_range,
+        encode_db_range,
+    );
+
+/// Converts a scalar to dB for a level control
+///
+/// Use with `translate`, passing the scalar to convert
+pub const LEVEL_CONTROL_SCALAR_TO_DECIBELS: Property<f32, Control, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioLevelControlPropertyConvertScalarToDecibels,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// Converts dB to a scalar for a level control
+///
+/// Use with `translate`, passing the dB value to convert
+pub const LEVEL_CONTROL_DECIBELS_TO_SCALAR: Property<f32, Control, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioLevelControlPropertyConvertDecibelsToScalar,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The curve a level control uses to convert between dB and scalar values
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const LEVEL_CONTROL_TRANSFER_FUNCTION: Property<
+    VolumeTransferFunction,
+    Control,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioLevelControlPropertyDecibelsToScalarTransferFunction,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_volume_transfer_function,
+    encode_volume_transfer_function,
+);
+
+/// Whether a boolean control, such as a mute, is on
+///
+/// Some controls don't allow writing
+pub const BOOLEAN_CONTROL_VALUE: Property<bool, Control, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioBooleanControlPropertyValue,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The IDs of the items currently selected
+///
+/// Some controls don't allow writing
+pub const SELECTOR_CONTROL_CURRENT_ITEM: Property<
+    Vec<u32>,
+    Control,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioSelectorControlPropertyCurrentItem,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_vec_audio_object_id,
+    encode_vec_u32,
+);
+
+/// The IDs of every item that can be selected
+pub const SELECTOR_CONTROL_AVAILABLE_ITEMS: Property<
+    Vec<u32>,
+    Control,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioSelectorControlPropertyAvailableItems,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_vec_audio_object_id,
+    encode_vec_u32,
+);
+
+/// The name of an item
+///
+/// Provide the item ID as the qualifier
+pub const SELECTOR_CONTROL_ITEM_NAME: Property<
+    String,
+    Control,
+    ReadOnly,
+    Silent,
+    NeedQualifier<u32>,
+> = Property::new(
+    address(
+        kAudioSelectorControlPropertyItemName,
+        kAudioObjectPropertyScopeGlobal,
+    ),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// The kind of an item, whose meaning depends on the control
+///
+/// Provide the item ID as the qualifier
+/// Not every control has it
+pub const SELECTOR_CONTROL_ITEM_KIND: Property<u32, Control, ReadOnly, Silent, NeedQualifier<u32>> =
+    Property::new(
+        address(
+            kAudioSelectorControlPropertyItemKind,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The position of a stereo pan control, from `0.0` (left) to `1.0` (right)
+pub const STEREO_PAN_CONTROL_VALUE: Property<f32, Control, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioStereoPanControlPropertyValue,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Known(size_of::<f32>() as u32),
+        read_f32,
+        encode_f32,
+    );
+
+/// The two channels a stereo pan control pans between
+pub const STEREO_PAN_CONTROL_CHANNELS: Property<ChannelPair, Control, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioStereoPanControlPropertyPanningChannels,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+        PropertySize::Unknown,
+        read_channel_pair,
+        encode_channel_pair,
+    );
+
+// ---- Audio unit constants ----
+// Properties of audio units, from `AudioUnitProperties.h`
+// An audio unit is an `AudioUnit` handle instead of an `AudioObjectID`, so these
+// are read and written with `AudioUnitGetProperty` and `AudioUnitSetProperty`
+
+/// The complete state of the audio unit as a preset dictionary
+///
+/// Save it to keep the unit's settings, and write it back to restore them
+pub const UNIT_CLASS_INFO: Property<PropertyList, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_dictionary,
+        encode_dictionary,
+    );
+
+/// The complete state of the audio unit as a preset dictionary
+///
+/// Provide the part as the element
+/// Save it to keep the unit's settings, and write it back to restore them
+///
+/// Part scoped
+pub const UNIT_PART_CLASS_INFO: Property<PropertyList, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Part),
+        PropertySize::Unknown,
+        read_dictionary,
+        encode_dictionary,
+    );
+
+/// Connects the output of another audio unit to this one
+///
+/// Provide the bus as the element
+/// Write-only
+///
+/// Input scoped
+pub const UNIT_INPUT_MAKE_CONNECTION: Property<
+    UnitConnection,
+    Unit,
+    WriteOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_MakeConnection, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_unit_connection,
+);
+
+/// The sample rate of the bus
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const UNIT_INPUT_SAMPLE_RATE: Property<f64, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_SampleRate, kAudioUnitScope_Input),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_f64,
+        encode_f64,
+    );
+
+/// The sample rate of the bus
+///
+/// Provide the bus as the element
+///
+/// Output scoped
+pub const UNIT_OUTPUT_SAMPLE_RATE: Property<f64, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_SampleRate, kAudioUnitScope_Output),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_f64,
+        encode_f64,
+    );
+
+/// The IDs of the parameters the audio unit has
+pub const UNIT_PARAMETER_LIST: Property<Vec<u32>, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_ParameterList, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// The IDs of the parameters the audio unit has
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const UNIT_INPUT_PARAMETER_LIST: Property<Vec<u32>, Unit, ReadOnly, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_ParameterList, kAudioUnitScope_Input),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// The IDs of the parameters the audio unit has
+///
+/// Provide the bus as the element
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PARAMETER_LIST: Property<Vec<u32>, Unit, ReadOnly, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_ParameterList, kAudioUnitScope_Output),
+        PropertySize::Unknown,
+        read_vec_audio_object_id,
+        encode_vec_u32,
+    );
+
+/// The name, unit, range and flags of a parameter
+///
+/// Provide the parameter ID as the element
+pub const UNIT_PARAMETER_INFO: Property<
+    UnitParameterInfo,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_unit_parameter_info,
+    encode_unit_parameter_info,
+);
+
+/// The name, unit, range and flags of a parameter
+///
+/// Provide the parameter ID as the element
+///
+/// Input scoped
+pub const UNIT_INPUT_PARAMETER_INFO: Property<
+    UnitParameterInfo,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_unit_parameter_info,
+    encode_unit_parameter_info,
+);
+
+/// The name, unit, range and flags of a parameter
+///
+/// Provide the parameter ID as the element
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PARAMETER_INFO: Property<
+    UnitParameterInfo,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Output),
+    PropertySize::Unknown,
+    read_unit_parameter_info,
+    encode_unit_parameter_info,
+);
+
+/// The function the audio unit uses for one of the audio unit calls
+///
+/// Provide the call's selector as the element
+/// Calling it directly skips the cost of dispatching through the system
+pub const UNIT_FAST_DISPATCH: Property<UnitFunctionPointer, Unit, ReadOnly, Silent, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_FastDispatch, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_unit_function_pointer,
+        encode_unit_function_pointer,
+    );
+
+/// How much of the available render time the audio unit uses, from `0` to `1`
+pub const UNIT_CPU_LOAD: Property<f64, Unit, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioUnitProperty_CPULoad, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<f64>() as u32),
+    read_f64,
+    encode_f64,
+);
+
+/// The format of the audio on the bus
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const UNIT_INPUT_STREAM_FORMAT: Property<
+    StreamDescription,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The format of the audio on the bus
+///
+/// Provide the bus as the element
+///
+/// Output scoped
+pub const UNIT_OUTPUT_STREAM_FORMAT: Property<
+    StreamDescription,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The number of elements, or buses, in the scope
+///
+/// Only some audio units allow writing it
+pub const UNIT_ELEMENT_COUNT: Property<u32, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_ElementCount, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// The number of elements, or buses, in the scope
+///
+/// Only some audio units allow writing it
+///
+/// Input scoped
+pub const UNIT_INPUT_ELEMENT_COUNT: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_ElementCount, kAudioUnitScope_Input),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The number of elements, or buses, in the scope
+///
+/// Only some audio units allow writing it
+///
+/// Output scoped
+pub const UNIT_OUTPUT_ELEMENT_COUNT: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_ElementCount, kAudioUnitScope_Output),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The time in seconds the audio unit takes to process its input
+pub const UNIT_LATENCY: Property<f64, Unit, ReadOnly, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_Latency, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<f64>() as u32),
+    read_f64,
+    encode_f64,
+);
+
+/// The combinations of input and output channels the audio unit supports
+///
+/// Negative counts stand for any number of channels
+pub const UNIT_SUPPORTED_NUM_CHANNELS: Property<
+    Vec<ChannelSupport>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SupportedNumChannels,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_channel_support,
+    encode_vec_channel_support,
+);
+
+/// The most frames the audio unit will be asked to render in one call
+pub const UNIT_MAXIMUM_FRAMES_PER_SLICE: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// Memory for the audio unit to use when it pulls input from a callback
+///
+/// Write-only
+pub const UNIT_SET_EXTERNAL_BUFFER: Property<UnitExternalBuffer, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_SetExternalBuffer, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_unit_external_buffer,
+    );
+
+/// The names of each value of an indexed parameter
+///
+/// Provide the parameter ID as the element
+/// There is one name for every value from the minimum to the maximum
+pub const UNIT_PARAMETER_VALUE_STRINGS: Property<
+    Vec<String>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterValueStrings,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_string,
+    encode_vec_string,
+);
+
+/// The names of each value of an indexed parameter
+///
+/// Provide the parameter ID as the element
+/// There is one name for every value from the minimum to the maximum
+///
+/// Input scoped
+pub const UNIT_INPUT_PARAMETER_VALUE_STRINGS: Property<
+    Vec<String>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterValueStrings,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_vec_string,
+    encode_vec_string,
+);
+
+/// The names of each value of an indexed parameter
+///
+/// Provide the parameter ID as the element
+/// There is one name for every value from the minimum to the maximum
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PARAMETER_VALUE_STRINGS: Property<
+    Vec<String>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterValueStrings,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_vec_string,
+    encode_vec_string,
+);
+
+/// The Carbon views the audio unit has
+pub const UNIT_UI_COMPONENT_LIST: Property<
+    Vec<ComponentDescription>,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_GetUIComponentList,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_component_description,
+    encode_vec_component_description,
+);
+
+/// The Carbon views the audio unit has
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const UNIT_INPUT_UI_COMPONENT_LIST: Property<
+    Vec<ComponentDescription>,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_GetUIComponentList, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_vec_component_description,
+    encode_vec_component_description,
+);
+
+/// The Carbon views the audio unit has
+///
+/// Provide the bus as the element
+///
+/// Output scoped
+pub const UNIT_OUTPUT_UI_COMPONENT_LIST: Property<
+    Vec<ComponentDescription>,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_GetUIComponentList,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_vec_component_description,
+    encode_vec_component_description,
+);
+
+/// The order of the channels on the bus
+///
+/// Provide the bus as the element
+/// Returns an error when the audio unit supports a layout but none is set
+///
+/// Input scoped
+pub const UNIT_INPUT_AUDIO_CHANNEL_LAYOUT: Property<
+    ChannelLayout,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_channel_layout,
+    encode_channel_layout,
+);
+
+/// The order of the channels on the bus
+///
+/// Provide the bus as the element
+/// Returns an error when the audio unit supports a layout but none is set
+///
+/// Output scoped
+pub const UNIT_OUTPUT_AUDIO_CHANNEL_LAYOUT: Property<
+    ChannelLayout,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_AudioChannelLayout,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_channel_layout,
+    encode_channel_layout,
+);
+
+/// The time in seconds until the output is silent after the input ends
+pub const UNIT_TAIL_TIME: Property<f64, Unit, ReadOnly, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_TailTime, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<f64>() as u32),
+    read_f64,
+    encode_f64,
+);
+
+/// Whether the input passes straight through to the output
+pub const UNIT_BYPASS_EFFECT: Property<bool, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The `OSStatus` of the last render that failed
+///
+/// Listen to hear about render errors as they happen
+pub const UNIT_LAST_RENDER_ERROR: Property<i32, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_LastRenderError, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<i32>() as u32),
+        read_i32,
+        encode_i32,
+    );
+
+/// The callback that provides input to the bus
+///
+/// Provide the bus as the element
+/// Write-only
+///
+/// Input scoped
+pub const UNIT_INPUT_SET_RENDER_CALLBACK: Property<
+    UnitRenderCallback,
+    Unit,
+    WriteOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_unit_render_callback,
+);
+
+/// The presets the audio unit comes with
+///
+/// Write one to `UNIT_PRESENT_PRESET` to use it
+pub const UNIT_FACTORY_PRESETS: Property<Vec<UnitPreset>, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_FactoryPresets, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_vec_unit_preset,
+        encode_vec_unit_preset,
+    );
+
+/// Where the host is using the audio unit, such as the name of a track
+pub const UNIT_CONTEXT_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_ContextName, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// The quality of the rendering, from `0` to `127`
+///
+/// Lower values use less CPU
+pub const UNIT_RENDER_QUALITY: Property<u32, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_RenderQuality, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// The callbacks the audio unit uses to ask the host about beat and transport
+///
+/// Write-only
+pub const UNIT_HOST_CALLBACKS: Property<UnitHostCallbacks, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_unit_host_callbacks,
+    );
+
+/// Whether the audio unit processes its input in the same buffer
+pub const UNIT_IN_PLACE_PROCESSING: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_InPlaceProcessing, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The name of the element
+pub const UNIT_ELEMENT_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_ElementName, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// The name of the element
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const UNIT_INPUT_ELEMENT_NAME: Property<String, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_ElementName, kAudioUnitScope_Input),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// The name of the element
+///
+/// Provide the bus as the element
+///
+/// Output scoped
+pub const UNIT_OUTPUT_ELEMENT_NAME: Property<String, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_ElementName, kAudioUnitScope_Output),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// The bundle and class names of the audio unit's Cocoa views
+pub const UNIT_COCOA_UI: Property<CocoaViewInfo, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_CocoaUI, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_cocoa_view_info,
+        encode_cocoa_view_info,
+    );
+
+/// The channel layouts the bus supports
+///
+/// Provide the bus as the element
+/// `UseChannelDescriptions` means custom layouts are supported too
+///
+/// Input scoped
+pub const UNIT_INPUT_SUPPORTED_CHANNEL_LAYOUT_TAGS: Property<
+    Vec<ChannelLayoutTag>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SupportedChannelLayoutTags,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_vec_channel_layout_tag,
+    encode_vec_channel_layout_tag,
+);
+
+/// The channel layouts the bus supports
+///
+/// Provide the bus as the element
+/// `UseChannelDescriptions` means custom layouts are supported too
+///
+/// Output scoped
+pub const UNIT_OUTPUT_SUPPORTED_CHANNEL_LAYOUT_TAGS: Property<
+    Vec<ChannelLayoutTag>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SupportedChannelLayoutTags,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_vec_channel_layout_tag,
+    encode_vec_channel_layout_tag,
+);
+
+/// A shortened name for a parameter
+///
+/// Use with `translate`, passing the parameter ID and the length you want
+pub const UNIT_PARAMETER_ID_NAME: Property<UnitParameterName, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_ParameterIDName, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_unit_parameter_name,
+        encode_unit_parameter_name,
+    );
+
+/// A shortened name for a parameter
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the parameter ID and the length you want
+///
+/// Input scoped
+pub const UNIT_INPUT_PARAMETER_ID_NAME: Property<
+    UnitParameterName,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_ParameterIDName, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_unit_parameter_name,
+    encode_unit_parameter_name,
+);
+
+/// A shortened name for a parameter
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the parameter ID and the length you want
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PARAMETER_ID_NAME: Property<
+    UnitParameterName,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_ParameterIDName, kAudioUnitScope_Output),
+    PropertySize::Unknown,
+    read_unit_parameter_name,
+    encode_unit_parameter_name,
+);
+
+/// The name of a group of parameters
+///
+/// Use with `translate`, passing the clump ID from `PARAMETER_INFO`
+pub const UNIT_PARAMETER_CLUMP_NAME: Property<UnitParameterName, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_ParameterClumpName,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Unknown,
+        read_unit_parameter_name,
+        encode_unit_parameter_name,
+    );
+
+/// The name of a group of parameters
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the clump ID from `PARAMETER_INFO`
+///
+/// Input scoped
+pub const UNIT_INPUT_PARAMETER_CLUMP_NAME: Property<
+    UnitParameterName,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_ParameterClumpName, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_unit_parameter_name,
+    encode_unit_parameter_name,
+);
+
+/// The name of a group of parameters
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the clump ID from `PARAMETER_INFO`
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PARAMETER_CLUMP_NAME: Property<
+    UnitParameterName,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterClumpName,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_name,
+    encode_unit_parameter_name,
+);
+
+/// The preset the audio unit is using
+///
+/// Negative preset numbers are user presets
+pub const UNIT_PRESENT_PRESET: Property<UnitPreset, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_unit_preset,
+        encode_unit_preset,
+    );
+
+/// The preset the audio unit is using
+///
+/// Provide the part as the element
+/// Negative preset numbers are user presets
+///
+/// Part scoped
+pub const UNIT_PART_PRESENT_PRESET: Property<UnitPreset, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Part),
+        PropertySize::Unknown,
+        read_unit_preset,
+        encode_unit_preset,
+    );
+
+/// Whether the audio unit is rendering offline, such as to a file
+pub const UNIT_OFFLINE_RENDER: Property<bool, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The text to display for a value of a parameter
+///
+/// Use with `translate`, passing the parameter ID and value
+/// No text means the value should be displayed as it is
+pub const UNIT_PARAMETER_STRING_FROM_VALUE: Property<
+    UnitParameterString,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterStringFromValue,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_string,
+    encode_unit_parameter_string,
+);
+
+/// The text to display for a value of a parameter
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the parameter ID and value
+/// No text means the value should be displayed as it is
+///
+/// Input scoped
+pub const UNIT_INPUT_PARAMETER_STRING_FROM_VALUE: Property<
+    UnitParameterString,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterStringFromValue,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_string,
+    encode_unit_parameter_string,
+);
+
+/// The text to display for a value of a parameter
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the parameter ID and value
+/// No text means the value should be displayed as it is
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PARAMETER_STRING_FROM_VALUE: Property<
+    UnitParameterString,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterStringFromValue,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_string,
+    encode_unit_parameter_string,
+);
+
+/// The value of a parameter from its display text
+///
+/// Use with `translate`, passing the parameter ID and text
+pub const UNIT_PARAMETER_VALUE_FROM_STRING: Property<
+    UnitParameterValue,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterValueFromString,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_value,
+    encode_unit_parameter_value,
+);
+
+/// The value of a parameter from its display text
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the parameter ID and text
+///
+/// Input scoped
+pub const UNIT_INPUT_PARAMETER_VALUE_FROM_STRING: Property<
+    UnitParameterValue,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterValueFromString,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_value,
+    encode_unit_parameter_value,
+);
+
+/// The value of a parameter from its display text
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing the parameter ID and text
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PARAMETER_VALUE_FROM_STRING: Property<
+    UnitParameterValue,
+    Unit,
+    ReadOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterValueFromString,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_value,
+    encode_unit_parameter_value,
+);
+
+/// The path of the audio unit's icon
+pub const UNIT_ICON_LOCATION: Property<PathBuf, Unit, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioUnitProperty_IconLocation, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_path,
+    encode_path,
+);
+
+/// The time in seconds between the audio on the bus and it being captured or
+/// heard
+///
+/// Provide the bus as the element
+/// `0` means there is no latency or it is unknown
+/// Write-only
+///
+/// Input scoped
+pub const UNIT_INPUT_PRESENTATION_LATENCY: Property<f64, Unit, WriteOnly, Silent, NeedElement> =
+    Property::new(
+        address(
+            kAudioUnitProperty_PresentationLatency,
+            kAudioUnitScope_Input,
+        ),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_write_only,
+        encode_f64,
+    );
+
+/// The time in seconds between the audio on the bus and it being captured or
+/// heard
+///
+/// Provide the bus as the element
+/// `0` means there is no latency or it is unknown
+/// Write-only
+///
+/// Output scoped
+pub const UNIT_OUTPUT_PRESENTATION_LATENCY: Property<f64, Unit, WriteOnly, Silent, NeedElement> =
+    Property::new(
+        address(
+            kAudioUnitProperty_PresentationLatency,
+            kAudioUnitScope_Output,
+        ),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_write_only,
+        encode_f64,
+    );
+
+/// The parameters that change along with a meta parameter
+pub const UNIT_DEPENDENT_PARAMETERS: Property<
+    Vec<DependentParameter>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_DependentParameters,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_dependent_parameter,
+    encode_vec_dependent_parameter,
+);
+
+/// The parameters that change along with a meta parameter
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const UNIT_INPUT_DEPENDENT_PARAMETERS: Property<
+    Vec<DependentParameter>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_DependentParameters,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_vec_dependent_parameter,
+    encode_vec_dependent_parameter,
+);
+
+/// The parameters that change along with a meta parameter
+///
+/// Provide the bus as the element
+///
+/// Output scoped
+pub const UNIT_OUTPUT_DEPENDENT_PARAMETERS: Property<
+    Vec<DependentParameter>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_DependentParameters,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_vec_dependent_parameter,
+    encode_vec_dependent_parameter,
+);
+
+/// The name and version of the app hosting the audio unit
+///
+/// Set it as early as possible
+/// Write-only
+pub const UNIT_HOST_IDENTIFIER: Property<UnitHostIdentifier, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_AUHostIdentifier, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_unit_host_identifier,
+    );
+
+/// The names of the MIDI outputs the audio unit has
+pub const UNIT_MIDI_OUTPUT_CALLBACK_INFO: Property<
+    Vec<String>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_MIDIOutputCallbackInfo,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_string,
+    encode_vec_string,
+);
+
+/// The callback that receives MIDI from the audio unit
+///
+/// Write-only
+pub const UNIT_MIDI_OUTPUT_CALLBACK: Property<
+    MIDIOutputCallback,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_MIDIOutputCallback,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_midi_output_callback,
+);
+
+/// The callback told which input samples ended up in each render's output
+///
+/// Only useful for units that change time, such as varispeed
+/// Can't be read back, because a closure can't be recovered from CoreAudio
+pub const UNIT_INPUT_SAMPLES_IN_OUTPUT: Property<
+    InputSamplesInOutputCallback,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_InputSamplesInOutput,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_input_samples_in_output_callback,
+);
+
+/// The complete state of the audio unit as saved in a document
+///
+/// When opening a document, try this first and fall back to
+/// `UNIT_CLASS_INFO` if the unit returns an error
+pub const UNIT_CLASS_INFO_FROM_DOCUMENT: Property<
+    PropertyList,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ClassInfoFromDocument,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_dictionary,
+    encode_dictionary,
+);
+
+/// Whether the bus allocates its own buffer
+///
+/// Provide the bus as the element
+/// Can't be changed while the audio unit is initialised
+///
+/// Input scoped
+pub const UNIT_INPUT_SHOULD_ALLOCATE_BUFFER: Property<
+    bool,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ShouldAllocateBuffer,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether the bus allocates its own buffer
+///
+/// Provide the bus as the element
+/// Can't be changed while the audio unit is initialised
+///
+/// Output scoped
+pub const UNIT_OUTPUT_SHOULD_ALLOCATE_BUFFER: Property<
+    bool,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ShouldAllocateBuffer,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The frequency response of the audio unit, for drawing a graph
+///
+/// Use with `translate`, passing up to 1024 frequencies to measure
+pub const UNIT_FREQUENCY_RESPONSE: Property<
+    Vec<FrequencyResponseBin>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(kAudioUnitProperty_FrequencyResponse, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_vec_frequency_response_bin,
+    encode_vec_frequency_response_bin,
+);
+
+/// The frequency response of the audio unit, for drawing a graph
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing up to 1024 frequencies to measure
+///
+/// Input scoped
+pub const UNIT_INPUT_FREQUENCY_RESPONSE: Property<
+    Vec<FrequencyResponseBin>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_FrequencyResponse, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_vec_frequency_response_bin,
+    encode_vec_frequency_response_bin,
+);
+
+/// The frequency response of the audio unit, for drawing a graph
+///
+/// Provide the bus as the element
+/// Use with `translate`, passing up to 1024 frequencies to measure
+///
+/// Output scoped
+pub const UNIT_OUTPUT_FREQUENCY_RESPONSE: Property<
+    Vec<FrequencyResponseBin>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_FrequencyResponse, kAudioUnitScope_Output),
+    PropertySize::Unknown,
+    read_vec_frequency_response_bin,
+    encode_vec_frequency_response_bin,
+);
+
+/// How often and for how long to plot a parameter's history
+pub const UNIT_PARAMETER_HISTORY_INFO: Property<
+    UnitParameterHistory,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParameterHistoryInfo,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_unit_parameter_history,
+    encode_unit_parameter_history,
+);
+
+/// A name the host gives this instance of the audio unit
+pub const UNIT_NICK_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_NickName, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+/// Asks a version 3 audio unit for its view controller
+///
+/// Write-only
+pub const UNIT_REQUEST_VIEW_CONTROLLER: Property<
+    ViewControllerRequest,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_RequestViewController,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_view_controller_request,
+);
+
+/// The most important parameters of the audio unit
+///
+/// The size of the buffer decides how many are returned
+pub const UNIT_PARAMETERS_FOR_OVERVIEW: Property<
+    Vec<UnitParameter>,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ParametersForOverview,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_unit_parameter,
+    encode_vec_unit_parameter,
+);
+
+/// Whether the audio unit supports MIDI Polyphonic Expression
+pub const UNIT_SUPPORTS_MPE: Property<bool, Unit, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The block the system calls when the render context changes
+///
+/// Only for the system: hosts must not call it
+pub const UNIT_RENDER_CONTEXT_OBSERVER: Property<
+    RenderContextObserver,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_RenderContextObserver,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_render_context_observer,
+    encode_render_context_observer,
+);
+
+/// The sample time of the most recent render
+pub const UNIT_LAST_RENDER_SAMPLE_TIME: Property<f64, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_LastRenderSampleTime,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<f64>() as u32),
+        read_f64,
+        encode_f64,
+    );
+
+/// Whether the audio unit runs in another process
+pub const UNIT_LOADED_OUT_OF_PROCESS: Property<bool, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_LoadedOutOfProcess,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The block that receives MIDI event lists from the audio unit
+///
+/// Set `UNIT_HOST_MIDI_PROTOCOL` first, then this, then initialise the unit
+/// Write-only
+pub const UNIT_MIDI_OUTPUT_EVENT_LIST_CALLBACK: Property<
+    MIDIEventListCallback,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_MIDIOutputEventListCallback,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_midi_event_list_callback,
+);
+
+/// The MIDI protocol the audio unit receives
+pub const UNIT_MIDI_PROTOCOL: Property<MIDIProtocol, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_AudioUnitMIDIProtocol,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_midi_protocol,
+        encode_midi_protocol,
+    );
+
+/// The MIDI protocol the host wants to receive
+///
+/// Can't be changed while the audio unit is initialised
+/// Write-only
+pub const UNIT_HOST_MIDI_PROTOCOL: Property<MIDIProtocol, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_HostMIDIProtocol, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_write_only,
+        encode_midi_protocol,
+    );
+
+/// How large the audio unit's MIDI output buffer should be
+pub const UNIT_MIDI_OUTPUT_BUFFER_SIZE_HINT: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_MIDIOutputBufferSizeHint,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The block that receives remote control events from a node app
+///
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+/// Can't be read back, because a closure can't be recovered from CoreAudio
+pub const UNIT_REMOTE_CONTROL_EVENT_LISTENER: Property<
+    RemoteControlEventListener,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_RemoteControlEventListener,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_remote_control_event_listener,
+);
+
+/// Whether the audio unit is connected to another app
+///
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+pub const UNIT_IS_INTER_APP_CONNECTED: Property<bool, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_IsInterAppConnected,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The URL that opens the app at the other end of the connection
+///
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+pub const UNIT_PEER_URL: Property<String, Unit, ReadOnly, Silent, NoExtra> = Property::new(
+    address(kAudioUnitProperty_PeerURL, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_url,
+    encode_url,
+);
+
+// ---- Audio unit MIDI mapping constants ----
+// Properties of music effects and instruments
+
+/// Every mapping from a MIDI message to a parameter
+///
+/// Writing replaces all existing mappings
+pub const UNIT_ALL_PARAMETER_MIDI_MAPPINGS: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_AllParameterMIDIMappings,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_parameter_midi_mapping,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Every mapping from a MIDI message to a parameter
+///
+/// Provide the bus as the element
+/// Writing replaces all existing mappings
+///
+/// Input scoped
+pub const UNIT_INPUT_ALL_PARAMETER_MIDI_MAPPINGS: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_AllParameterMIDIMappings,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_vec_parameter_midi_mapping,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Every mapping from a MIDI message to a parameter
+///
+/// Provide the bus as the element
+/// Writing replaces all existing mappings
+///
+/// Output scoped
+pub const UNIT_OUTPUT_ALL_PARAMETER_MIDI_MAPPINGS: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_AllParameterMIDIMappings,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_vec_parameter_midi_mapping,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Adds mappings from MIDI messages to parameters
+///
+/// A parameter only has one mapping, so adding another replaces it
+/// Write-only
+pub const UNIT_ADD_PARAMETER_MIDI_MAPPING: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_AddParameterMIDIMapping,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Adds mappings from MIDI messages to parameters
+///
+/// Provide the bus as the element
+/// A parameter only has one mapping, so adding another replaces it
+/// Write-only
+///
+/// Input scoped
+pub const UNIT_INPUT_ADD_PARAMETER_MIDI_MAPPING: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    WriteOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_AddParameterMIDIMapping,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Adds mappings from MIDI messages to parameters
+///
+/// Provide the bus as the element
+/// A parameter only has one mapping, so adding another replaces it
+/// Write-only
+///
+/// Output scoped
+pub const UNIT_OUTPUT_ADD_PARAMETER_MIDI_MAPPING: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    WriteOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_AddParameterMIDIMapping,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Removes mappings from MIDI messages to parameters
+///
+/// Mappings that don't exist are ignored
+/// Write-only
+pub const UNIT_REMOVE_PARAMETER_MIDI_MAPPING: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_RemoveParameterMIDIMapping,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Removes mappings from MIDI messages to parameters
+///
+/// Provide the bus as the element
+/// Mappings that don't exist are ignored
+/// Write-only
+///
+/// Input scoped
+pub const UNIT_INPUT_REMOVE_PARAMETER_MIDI_MAPPING: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    WriteOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_RemoveParameterMIDIMapping,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Removes mappings from MIDI messages to parameters
+///
+/// Provide the bus as the element
+/// Mappings that don't exist are ignored
+/// Write-only
+///
+/// Output scoped
+pub const UNIT_OUTPUT_REMOVE_PARAMETER_MIDI_MAPPING: Property<
+    Vec<ParameterMIDIMapping>,
+    Unit,
+    WriteOnly,
+    Silent,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_RemoveParameterMIDIMapping,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_vec_parameter_midi_mapping,
+);
+
+/// Maps the next MIDI message to a parameter
+///
+/// Listen to know when the mapping is made, then read it back
+/// Reading returns an error until then
+pub const UNIT_HOT_MAP_PARAMETER_MIDI_MAPPING: Property<
+    ParameterMIDIMapping,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_HotMapParameterMIDIMapping,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_parameter_midi_mapping,
+    encode_parameter_midi_mapping,
+);
+
+/// Maps the next MIDI message to a parameter
+///
+/// Provide the bus as the element
+/// Listen to know when the mapping is made, then read it back
+/// Reading returns an error until then
+///
+/// Input scoped
+pub const UNIT_INPUT_HOT_MAP_PARAMETER_MIDI_MAPPING: Property<
+    ParameterMIDIMapping,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_HotMapParameterMIDIMapping,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_parameter_midi_mapping,
+    encode_parameter_midi_mapping,
+);
+
+/// Maps the next MIDI message to a parameter
+///
+/// Provide the bus as the element
+/// Listen to know when the mapping is made, then read it back
+/// Reading returns an error until then
+///
+/// Output scoped
+pub const UNIT_OUTPUT_HOT_MAP_PARAMETER_MIDI_MAPPING: Property<
+    ParameterMIDIMapping,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_HotMapParameterMIDIMapping,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Unknown,
+    read_parameter_midi_mapping,
+    encode_parameter_midi_mapping,
+);
+
+// ---- Music device constants ----
+// Properties of instrument units
+
+/// The path of the XML file describing the instrument
+pub const MUSIC_DEVICE_MIDI_XML_NAMES: Property<PathBuf, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_MIDIXMLNames, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_path,
+        encode_path,
+    );
+
+/// The group a part is assigned to
+///
+/// Provide the part as the element
+pub const MUSIC_DEVICE_PART_GROUP: Property<u32, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kMusicDeviceProperty_PartGroup, kAudioUnitScope_Part),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// Whether events say if they are realtime or scheduled ahead of time
+///
+/// Changes the sample offset of every event into a bit field
+/// Write-only
+pub const MUSIC_DEVICE_DUAL_SCHEDULING_MODE: Property<bool, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kMusicDeviceProperty_DualSchedulingMode,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_write_only,
+        encode_bool,
+    );
+
+/// Whether the instrument supports starting and stopping individual notes
+pub const MUSIC_DEVICE_SUPPORTS_START_STOP_NOTE: Property<bool, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kMusicDeviceProperty_SupportsStartStopNote,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The number of instruments in the loaded sound bank
+///
+/// `0` for instruments that only have one sound
+pub const MUSIC_DEVICE_INSTRUMENT_COUNT: Property<u32, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_InstrumentCount, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The ID of an instrument in the loaded sound bank
+///
+/// Provide the index of the instrument as the element, up to
+/// `MUSIC_DEVICE_INSTRUMENT_COUNT`
+pub const MUSIC_DEVICE_INSTRUMENT_NUMBER: Property<u32, Unit, ReadOnly, Silent, NeedElement> =
+    Property::new(
+        address(
+            kMusicDeviceProperty_InstrumentNumber,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The name of an instrument in the loaded sound bank
+///
+/// Provide the ID from `MUSIC_DEVICE_INSTRUMENT_NUMBER` as the element
+pub const MUSIC_DEVICE_INSTRUMENT_NAME: Property<String, Unit, ReadOnly, Silent, NeedElement> =
+    Property::new(
+        address(kMusicDeviceProperty_InstrumentName, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_c_string,
+        encode_c_string,
+    );
+
+/// The name of the loaded sound bank
+pub const MUSIC_DEVICE_BANK_NAME: Property<String, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_BankName, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// The path of the loaded sound bank
+///
+/// Documented as read-only on `DLSMusicDevice` and writeable on `AUMIDISynth`
+pub const MUSIC_DEVICE_SOUND_BANK_URL: Property<PathBuf, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_SoundBankURL, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_path,
+        encode_path,
+    );
+
+/// The contents of a sound bank to load from memory
+pub const MUSIC_DEVICE_SOUND_BANK_DATA: Property<Vec<u8>, Unit, ReadWrite, Silent, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_SoundBankData, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_bytes,
+        encode_bytes,
+    );
+
+/// Whether samples are streamed from disk instead of loaded into memory
+pub const MUSIC_DEVICE_STREAM_FROM_DISK: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_StreamFromDisk, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The raw `FSRef` of the sound bank
+///
+/// Use `MUSIC_DEVICE_SOUND_BANK_URL` instead
+pub const MUSIC_DEVICE_SOUND_BANK_FS_REF: Property<Vec<u8>, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_SoundBankFSRef, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_bytes,
+        encode_bytes,
+    );
+
+/// The output bus a group plays through
+///
+/// Provide the group as the element
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const MUSIC_DEVICE_GROUP_OUTPUT_BUS: Property<u32, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kMusicDeviceProperty_GroupOutputBus, kAudioUnitScope_Group),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The raw `FSSpec` of the sound bank
+///
+/// Deprecated by CoreAudio: use `MUSIC_DEVICE_SOUND_BANK_URL` instead
+pub const MUSIC_DEVICE_SOUND_BANK_FS_SPEC: Property<Vec<u8>, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kMusicDeviceProperty_SoundBankFSSpec, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_bytes,
+        encode_bytes,
+    );
+
+/// Whether program changes load instruments instead of switching to them
+///
+/// Turn it off again before starting playback
+/// Write-only
+pub const MIDI_SYNTH_ENABLE_PRELOAD: Property<bool, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAUMIDISynthProperty_EnablePreload, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_write_only,
+        encode_bool,
+    );
+
+/// Loads an instrument into the sampler from a file
+///
+/// Write-only
+pub const SAMPLER_LOAD_INSTRUMENT: Property<SamplerInstrument, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAUSamplerProperty_LoadInstrument, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_sampler_instrument,
+    );
+
+/// Makes a new sampler preset from audio files
+///
+/// Clears the previous preset
+/// Write-only
+pub const SAMPLER_LOAD_AUDIO_FILES: Property<Vec<PathBuf>, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAUSamplerProperty_LoadAudioFiles, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_vec_path,
+    );
+
+/// Loads a preset from a sound bank into the sampler
+///
+/// Write-only
+///
+/// Deprecated by CoreAudio: use `SAMPLER_LOAD_INSTRUMENT` instead
+pub const SAMPLER_LOAD_PRESET_FROM_BANK: Property<
+    SamplerBankPreset,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAUSamplerProperty_LoadPresetFromBank,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_sampler_bank_preset,
+);
+
+// ---- Offline, panner and migration unit constants ----
+
+/// The number of input samples to process
+///
+/// Writing it resets the audio unit
+pub const OFFLINE_UNIT_INPUT_SIZE: Property<u64, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitOfflineProperty_InputSize, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u64>() as u32),
+        read_u64,
+        encode_u64,
+    );
+
+/// An estimate of the number of samples the audio unit will output
+///
+/// Only valid once `OFFLINE_UNIT_INPUT_SIZE` is set
+pub const OFFLINE_UNIT_OUTPUT_SIZE: Property<u64, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitOfflineProperty_OutputSize, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u64>() as u32),
+        read_u64,
+        encode_u64,
+    );
+
+/// The sample processing starts from
+pub const OFFLINE_UNIT_START_OFFSET: Property<u64, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitOfflineProperty_StartOffset,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u64>() as u32),
+        read_u64,
+        encode_u64,
+    );
+
+/// Whether the audio unit needs to look through its input before processing
+pub const OFFLINE_UNIT_PREFLIGHT_REQUIREMENTS: Property<
+    OfflinePreflight,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitOfflineProperty_PreflightRequirements,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_offline_preflight,
+    encode_offline_preflight,
+);
+
+/// The name of the preflight operation, to show to the user
+pub const OFFLINE_UNIT_PREFLIGHT_NAME: Property<String, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitOfflineProperty_PreflightName,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// The gain of a panner at different distances
+///
+/// Deprecated by CoreAudio, with no replacement
+#[allow(deprecated)]
+pub const PANNER_DISTANCE_ATTENUATION_DATA: Property<
+    Vec<DistanceAttenuation>,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_DistanceAttenuationData,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_distance_attenuation,
+    encode_vec_distance_attenuation,
+);
+
+/// The other plug-ins whose settings the audio unit can take over
+pub const MIGRATE_FROM_PLUGIN: Property<
+    Vec<OtherPluginDescription>,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(kAudioUnitMigrateProperty_FromPlugin, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_vec_other_plugin_description,
+    encode_vec_other_plugin_description,
+);
+
+/// Converts a parameter value of another plug-in to one of this audio unit
+///
+/// Use with `translate`, passing the other plug-in's parameter and value
+pub const MIGRATE_OLD_AUTOMATION: Property<
+    ParameterValueTranslation,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitMigrateProperty_OldAutomation,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_parameter_value_translation,
+    encode_parameter_value_translation,
+);
+
+// ---- Output and converter unit constants ----
+
+/// The algorithm used to convert between sample rates
+pub const CONVERTER_SAMPLE_RATE_CONVERTER_COMPLEXITY: Property<
+    SampleRateConverterComplexity,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SampleRateConverterComplexity,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_sample_rate_converter_complexity,
+    encode_sample_rate_converter_complexity,
+);
+
+/// The `AudioObjectID` of the device the unit plays to or records from
+pub const OUTPUT_UNIT_CURRENT_DEVICE: Property<
+    AudioObjectID,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioOutputUnitProperty_CurrentDevice,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<AudioObjectID>() as u32),
+    read_audio_object_id,
+    encode_audio_object_id,
+);
+
+/// Whether the unit is running
+pub const OUTPUT_UNIT_IS_RUNNING: Property<bool, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The source channel used for each destination channel
+///
+/// Provide the bus as the element
+/// `-1` leaves a destination channel silent
+///
+/// Input scoped
+pub const OUTPUT_UNIT_INPUT_CHANNEL_MAP: Property<
+    Vec<i32>,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Input),
+    PropertySize::Unknown,
+    read_vec_i32,
+    encode_vec_i32,
+);
+
+/// The source channel used for each destination channel
+///
+/// Provide the bus as the element
+/// `-1` leaves a destination channel silent
+///
+/// Output scoped
+pub const OUTPUT_UNIT_OUTPUT_CHANNEL_MAP: Property<
+    Vec<i32>,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Output),
+    PropertySize::Unknown,
+    read_vec_i32,
+    encode_vec_i32,
+);
+
+/// Whether the unit records from its device
+///
+/// Input is always on element `1`
+///
+/// Input scoped
+pub const OUTPUT_UNIT_INPUT_ENABLE_IO: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        AudioObjectPropertyAddress {
+            mSelector: kAudioOutputUnitProperty_EnableIO,
+            mScope: kAudioUnitScope_Input,
+            mElement: 1,
+        },
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the unit plays to its device
+///
+/// Output is always on element `0`
+///
+/// Output scoped
+pub const OUTPUT_UNIT_OUTPUT_ENABLE_IO: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the unit's device has input streams
+///
+/// Input is always on element `1`
+///
+/// Input scoped
+pub const OUTPUT_UNIT_INPUT_HAS_IO: Property<bool, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        AudioObjectPropertyAddress {
+            mSelector: kAudioOutputUnitProperty_HasIO,
+            mScope: kAudioUnitScope_Input,
+            mElement: 1,
+        },
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the unit's device has output streams
+///
+/// Output is always on element `0`
+///
+/// Output scoped
+pub const OUTPUT_UNIT_OUTPUT_HAS_IO: Property<bool, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioOutputUnitProperty_HasIO, kAudioUnitScope_Output),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The time the next start happens at
+///
+/// Only applies to one start
+/// Write-only
+pub const OUTPUT_UNIT_START_TIME: Property<UnitStartTime, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioOutputUnitProperty_StartTime, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_unit_start_time,
+    );
+
+/// The callback told when input is available
+///
+/// The callback gets no audio: call `AudioUnitRender` to fetch it
+/// Can't be read back, because a closure can't be recovered from CoreAudio
+pub const OUTPUT_UNIT_SET_INPUT_CALLBACK: Property<
+    UnitRenderCallback,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioOutputUnitProperty_SetInputCallback,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_unit_render_callback,
+);
+
+/// Whether timestamps start from `0` instead of using the device's
+pub const OUTPUT_UNIT_START_TIMESTAMPS_AT_ZERO: Property<
+    bool,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioOutputUnitProperty_StartTimestampsAtZero,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The OS workgroup the unit's I/O thread belongs to
+pub const OUTPUT_UNIT_OS_WORKGROUP: Property<OSWorkgroup, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioOutputUnitProperty_OSWorkgroup, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_os_workgroup,
+        encode_os_workgroup,
+    );
+
+/// The callbacks that receive MIDI from the host app
+///
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+/// Can't be read back, because a closure can't be recovered from CoreAudio
+pub const OUTPUT_UNIT_MIDI_CALLBACKS: Property<MIDICallbacks, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioOutputUnitProperty_MIDICallbacks,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_midi_callbacks,
+    );
+
+/// Whether the host app receives remote control events
+///
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+pub const OUTPUT_UNIT_HOST_RECEIVES_REMOTE_CONTROL_EVENTS: Property<
+    bool,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioOutputUnitProperty_HostReceivesRemoteControlEvents,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Sends a remote control event to the host app
+///
+/// Write-only
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+pub const OUTPUT_UNIT_REMOTE_CONTROL_TO_HOST: Property<
+    RemoteControlEvent,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioOutputUnitProperty_RemoteControlToHost,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_write_only,
+    encode_remote_control_event,
+);
+
+/// Notifies that the host app started or stopped playing or recording
+///
+/// The value is always `0`, so only listen to it
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+pub const OUTPUT_UNIT_HOST_TRANSPORT_STATE: Property<u32, Unit, ReadOnly, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioOutputUnitProperty_HostTransportState,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The component description the host app used to connect
+///
+/// Inter-app audio is an iOS feature, so this does nothing useful on macOS
+pub const OUTPUT_UNIT_NODE_COMPONENT_DESCRIPTION: Property<
+    ComponentDescription,
+    Unit,
+    ReadOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioOutputUnitProperty_NodeComponentDescription,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_component_description,
+    encode_component_description,
+);
+
+// ---- Voice processing unit constants ----
+
+/// Whether the microphone skips voice processing
+///
+/// Voice Isolation and Wide Spectrum take priority over it
+pub const VOICE_UNIT_BYPASS: Property<bool, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(
+        kAUVoiceIOProperty_BypassVoiceProcessing,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Whether the microphone's gain is adjusted automatically
+pub const VOICE_UNIT_ENABLE_AGC: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAUVoiceIOProperty_VoiceProcessingEnableAGC,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the processed microphone signal is muted
+pub const VOICE_UNIT_MUTE_OUTPUT: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAUVoiceIOProperty_MuteOutput, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The block told when someone starts or stops talking while muted
+/// (macOS 14.0+)
+///
+/// Mute with `VOICE_UNIT_MUTE_OUTPUT` for this to work
+/// Write-only
+pub const VOICE_UNIT_MUTED_SPEECH_ACTIVITY_LISTENER: Property<
+    MutedSpeechActivityListener,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAUVoiceIOProperty_MutedSpeechActivityEventListener,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_muted_speech_activity_listener,
+);
+
+/// How much other audio is turned down during voice chat (macOS 14.0+)
+pub const VOICE_UNIT_OTHER_AUDIO_DUCKING: Property<
+    DuckingConfiguration,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAUVoiceIOProperty_OtherAudioDuckingConfiguration,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_ducking_configuration,
+    encode_ducking_configuration,
+);
+
+/// The quality of the voice processing, from `0` to `127`
+///
+/// Deprecated by CoreAudio, with no replacement
+#[allow(deprecated)]
+pub const VOICE_UNIT_QUALITY: Property<u32, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(
+        kAUVoiceIOProperty_VoiceProcessingQuality,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+// ---- EQ and mixer unit constants ----
+
+/// The number of bands in the equaliser
+///
+/// Can't be changed while the unit is initialised
+pub const EQ_UNIT_NUMBER_OF_BANDS: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAUNBandEQProperty_NumberOfBands, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The most bands the equaliser can have
+pub const EQ_UNIT_MAX_NUMBER_OF_BANDS: Property<u32, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAUNBandEQProperty_MaxNumberOfBands, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The filter coefficients of the equaliser, five for each band
+pub const EQ_UNIT_BIQUAD_COEFFICIENTS: Property<Vec<f64>, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAUNBandEQProperty_BiquadCoefficients,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Unknown,
+        read_vec_f64,
+        encode_vec_f64,
+    );
+
+/// Whether the mixer measures levels
+pub const MIXER_UNIT_METERING_MODE: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_MeteringMode, kAudioUnitScope_Global),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the mixer measures levels
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const MIXER_UNIT_INPUT_METERING_MODE: Property<bool, Unit, ReadWrite, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_MeteringMode, kAudioUnitScope_Input),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the mixer measures levels
+///
+/// Provide the bus as the element
+///
+/// Output scoped
+pub const MIXER_UNIT_OUTPUT_METERING_MODE: Property<
+    bool,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(kAudioUnitProperty_MeteringMode, kAudioUnitScope_Output),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// Every volume of a matrix mixer
+///
+/// Holds one more row and column than `MIXER_UNIT_MATRIX_DIMENSIONS`:
+/// inputs are in the last column, outputs in the last row, and the global
+/// volume in the corner
+pub const MIXER_UNIT_MATRIX_LEVELS: Property<Vec<f32>, Unit, ReadWrite, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_MatrixLevels, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_vec_f32,
+        encode_vec_f32,
+    );
+
+/// The volume from each input channel to each output channel of a
+/// multichannel mixer
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const MIXER_UNIT_INPUT_MATRIX_LEVELS: Property<Vec<f32>, Unit, ReadWrite, Silent, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_MatrixLevels, kAudioUnitScope_Input),
+        PropertySize::Unknown,
+        read_vec_f32,
+        encode_vec_f32,
+    );
+
+/// The number of input and output channels of a matrix mixer
+pub const MIXER_UNIT_MATRIX_DIMENSIONS: Property<
+    MatrixDimensions,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(kAudioUnitProperty_MatrixDimensions, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_matrix_dimensions,
+    encode_matrix_dimensions,
+);
+
+/// The peak since the last read, and whether any sample was infinite or not a
+/// number
+pub const MIXER_UNIT_METER_CLIPPING: Property<MeterClipping, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_MeterClipping, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_meter_clipping,
+        encode_meter_clipping,
+    );
+
+/// The timestamp that keeps a bus's sample times continuous
+///
+/// Provide the bus as the element
+/// Read it after disconnecting a bus, and write it before reconnecting
+/// Can't be used while the bus is rendering
+///
+/// Input scoped
+pub const MIXER_UNIT_INPUT_ANCHOR_TIME_STAMP: Property<Time, Unit, ReadWrite, Silent, NeedElement> =
+    Property::new(
+        address(
+            kAudioUnitProperty_InputAnchorTimeStamp,
+            kAudioUnitScope_Input,
+        ),
+        PropertySize::Unknown,
+        read_time,
+        encode_time,
+    );
+
+// ---- Spatial mixer and audio mix unit constants ----
+
+/// The kind of room the reverb simulates
+pub const SPATIAL_MIXER_REVERB_ROOM_TYPE: Property<
+    ReverbRoomType,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(kAudioUnitProperty_ReverbRoomType, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_reverb_room_type,
+    encode_reverb_room_type,
+);
+
+/// Whether the unit uses its own reverb
+///
+/// Music devices have it too
+pub const SPATIAL_MIXER_USES_INTERNAL_REVERB: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_UsesInternalReverb,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// The algorithm that places the bus in space
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const SPATIAL_MIXER_INPUT_SPATIALIZATION_ALGORITHM: Property<
+    SpatializationAlgorithm,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatializationAlgorithm,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_spatialization_algorithm,
+    encode_spatialization_algorithm,
+);
+
+/// Which extra effects are rendered for the bus
+///
+/// Also the rendering flags of the deprecated 3D mixer, which has more of them
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const SPATIAL_MIXER_INPUT_RENDERING_FLAGS: Property<
+    SpatialMixerRenderingFlags,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerRenderingFlags,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_spatial_mixer_rendering_flags,
+    encode_spatial_mixer_rendering_flags,
+);
+
+/// How the channels of the bus are rendered
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const SPATIAL_MIXER_INPUT_SOURCE_MODE: Property<
+    SpatialMixerSourceMode,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerSourceMode,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_spatial_mixer_source_mode,
+    encode_spatial_mixer_source_mode,
+);
+
+/// How the bus gets quieter with distance
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const SPATIAL_MIXER_INPUT_DISTANCE_PARAMS: Property<
+    MixerDistanceParams,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerDistanceParams,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_mixer_distance_params,
+    encode_mixer_distance_params,
+);
+
+/// The curve the bus gets quieter along
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const SPATIAL_MIXER_INPUT_ATTENUATION_CURVE: Property<
+    AttenuationCurve,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerAttenuationCurve,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_attenuation_curve,
+    encode_attenuation_curve,
+);
+
+/// The kind of hardware the audio is rendered for
+///
+/// Only used with the `UseOutputType` algorithm
+/// Audio mix units have it too
+pub const SPATIAL_MIXER_OUTPUT_TYPE: Property<
+    SpatialMixerOutputType,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerOutputType,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_spatial_mixer_output_type,
+    encode_spatial_mixer_output_type,
+);
+
+/// How a point source sounds from inside the listener's head
+///
+/// Provide the bus as the element
+///
+/// Input scoped
+pub const SPATIAL_MIXER_INPUT_POINT_SOURCE_IN_HEAD_MODE: Property<
+    PointSourceInHeadMode,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerPointSourceInHeadMode,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_point_source_in_head_mode,
+    encode_point_source_in_head_mode,
+);
+
+/// Whether AirPods motion sensors rotate the sound (macOS 12.3+)
+pub const SPATIAL_MIXER_ENABLE_HEAD_TRACKING: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_SpatialMixerEnableHeadTracking,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether to use the listener's personal spatial audio profile (macOS 13.0+)
+pub const SPATIAL_MIXER_PERSONALIZED_HRTF_MODE: Property<
+    PersonalizedHRTFMode,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerPersonalizedHRTFMode,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_personalized_hrtf_mode,
+    encode_personalized_hrtf_mode,
+);
+
+/// Whether a personal spatial audio profile is in use (macOS 14.0+)
+///
+/// Only reliable once the unit is initialised
+pub const SPATIAL_MIXER_IS_USING_PERSONALIZED_HRTF: Property<
+    bool,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpatialMixerAnyInputIsUsingPersonalizedHRTF,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The remix metadata from the audio file (macOS 26.0+)
+pub const AUDIO_MIX_SPATIAL_METADATA: Property<Vec<u8>, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAUAudioMixProperty_SpatialAudioMixMetadata,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Unknown,
+        read_data,
+        encode_data,
+    );
+
+/// Whether the unit renders to speakers instead of ambisonics (macOS 26.0+)
+pub const AUDIO_MIX_ENABLE_SPATIALIZATION: Property<bool, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAUAudioMixProperty_EnableSpatialization,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_bool,
+        encode_bool,
+    );
+
+/// Whether the bus changes pitch as it moves
+///
+/// Provide the bus as the element
+/// Write-only
+///
+/// Deprecated by CoreAudio: use the spatial mixer instead
+///
+/// Input scoped
+#[allow(deprecated)]
+pub const MIXER_3D_INPUT_DOPPLER_SHIFT: Property<bool, Unit, WriteOnly, Listenable, NeedElement> =
+    Property::new(
+        address(kAudioUnitProperty_DopplerShift, kAudioUnitScope_Input),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_write_only,
+        encode_bool,
+    );
+
+/// The distance attenuation of the bus as raw bytes
+///
+/// Provide the bus as the element
+/// CoreAudio doesn't document the format
+///
+/// Deprecated by CoreAudio: use the spatial mixer instead
+///
+/// Input scoped
+#[allow(deprecated)]
+pub const MIXER_3D_INPUT_DISTANCE_ATTENUATION: Property<
+    Vec<u8>,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_3DMixerDistanceAtten,
+        kAudioUnitScope_Input,
+    ),
+    PropertySize::Unknown,
+    read_bytes,
+    encode_bytes,
+);
+
+/// The reverb preset as raw bytes
+///
+/// CoreAudio doesn't document the format
+///
+/// Deprecated by CoreAudio: use the spatial mixer instead
+#[allow(deprecated)]
+pub const MIXER_3D_REVERB_PRESET: Property<Vec<u8>, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_ReverbPreset, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_bytes,
+        encode_bytes,
+    );
+
+/// The panning mode
+///
+/// CoreAudio doesn't document the values
+///
+/// Deprecated by CoreAudio, with no replacement
+pub const MIXER_3D_PANNER_MODE: Property<u32, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_PannerMode, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// The arrangement of the speakers
+///
+/// Provide the bus as the element
+///
+/// Deprecated by CoreAudio: use `UNIT_OUTPUT_AUDIO_CHANNEL_LAYOUT` instead
+///
+/// Output scoped
+pub const MIXER_3D_OUTPUT_SPEAKER_CONFIGURATION: Property<
+    SpeakerConfiguration,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NeedElement,
+> = Property::new(
+    address(
+        kAudioUnitProperty_SpeakerConfiguration,
+        kAudioUnitScope_Output,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_speaker_configuration,
+    encode_speaker_configuration,
+);
+
+// ---- Player and deferred renderer unit constants ----
+
+/// Schedules a buffer to play
+///
+/// The slice and its buffers must stay alive until it has played
+/// Write-only
+pub const SCHEDULED_PLAYER_SCHEDULE_SLICE: Property<
+    ScheduledAudioSlice,
+    Unit,
+    WriteOnly,
+    Silent,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_ScheduleAudioSlice,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_write_only,
+    encode_scheduled_audio_slice,
+);
+
+/// The time playback starts, which scheduled audio is relative to
+///
+/// A sample time of `-1` or a host time of `0` starts straight away
+pub const SCHEDULED_PLAYER_START_TIME_STAMP: Property<Time, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_ScheduleStartTimeStamp,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Unknown,
+        read_time,
+        encode_time,
+    );
+
+/// The time since playback started
+///
+/// The sample time is `-1` before then
+pub const SCHEDULED_PLAYER_CURRENT_PLAY_TIME: Property<Time, Unit, ReadOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_CurrentPlayTime, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_time,
+        encode_time,
+    );
+
+/// The open files to play
+///
+/// Can't be changed during playback, and the files must stay open
+/// Write-only
+pub const FILE_PLAYER_FILE_IDS: Property<Vec<AudioFile>, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_ScheduledFileIDs, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_vec_audio_file,
+    );
+
+/// Schedules part of a file to play
+///
+/// Write-only
+pub const FILE_PLAYER_FILE_REGION: Property<ScheduledFileRegion, Unit, WriteOnly, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_ScheduledFileRegion,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Unknown,
+        read_write_only,
+        encode_scheduled_file_region,
+    );
+
+/// The number of frames to read from disk before playing
+///
+/// Writing blocks until they are read, and `0` uses the default
+/// Write-only
+pub const FILE_PLAYER_PRIME: Property<u32, Unit, WriteOnly, Silent, NoExtra> = Property::new(
+    address(
+        kAudioUnitProperty_ScheduledFilePrime,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_write_only,
+    encode_u32,
+);
+
+/// The size of each disk buffer in frames
+///
+/// CoreAudio doesn't implement it yet
+pub const FILE_PLAYER_BUFFER_SIZE_FRAMES: Property<u32, Unit, ReadWrite, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_ScheduledFileBufferSizeFrames,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The number of disk buffers
+///
+/// CoreAudio doesn't implement it yet
+pub const FILE_PLAYER_NUMBER_BUFFERS: Property<u32, Unit, ReadWrite, Silent, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_ScheduledFileNumberBuffers,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The number of frames to pull from the input at a time
+///
+/// Must be at least as large as the downstream unit's
+pub const DEFERRED_RENDERER_PULL_SIZE: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_DeferredRendererPullSize,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// The number of frames of latency to add
+pub const DEFERRED_RENDERER_EXTRA_LATENCY: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_DeferredRendererExtraLatency,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+/// How long to wait for late audio, in frames
+///
+/// Rendering fails if the audio still isn't ready
+pub const DEFERRED_RENDERER_WAIT_FRAMES: Property<u32, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(
+            kAudioUnitProperty_DeferredRendererWaitFrames,
+            kAudioUnitScope_Global,
+        ),
+        PropertySize::Known(size_of::<u32>() as u32),
+        read_u32,
+        encode_u32,
+    );
+
+// ---- Network unit constants ----
+
+/// The host to receive audio from
+///
+/// Bonjour names must be resolved first
+pub const NET_RECEIVE_HOSTNAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAUNetReceiveProperty_Hostname, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// The password to give the sender
+///
+/// Leave it empty for no password
+pub const NET_RECEIVE_PASSWORD: Property<String, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAUNetReceiveProperty_Password, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// The network port to send from
+pub const NET_SEND_PORT_NUMBER: Property<u32, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAUNetSendProperty_PortNum, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// The format audio is sent in
+///
+/// Use `NET_SEND_TRANSMISSION_FORMAT_INDEX` for compressed formats, since
+/// this can't give a bit rate
+pub const NET_SEND_TRANSMISSION_FORMAT: Property<
+    StreamDescription,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAUNetSendProperty_TransmissionFormat,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<AudioStreamBasicDescription>() as u32),
+    read_stream_description,
+    encode_stream_description,
+);
+
+/// The preset format audio is sent in
+pub const NET_SEND_TRANSMISSION_FORMAT_INDEX: Property<
+    NetSendFormat,
+    Unit,
+    ReadWrite,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAUNetSendProperty_TransmissionFormatIndex,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_net_send_format,
+    encode_net_send_format,
+);
+
+/// The name the audio is published under on the network
+pub const NET_SEND_SERVICE_NAME: Property<String, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAUNetSendProperty_ServiceName, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_string,
+        encode_string,
+    );
+
+/// Whether the unit is disconnected
+///
+/// Write `false` to connect and `true` to disconnect
+/// Network receive units have it too
+pub const NET_SEND_DISCONNECT: Property<bool, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAUNetSendProperty_Disconnect, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_bool,
+    encode_bool,
+);
+
+/// The password receivers must give
+///
+/// Leave it empty for no password
+pub const NET_SEND_PASSWORD: Property<String, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAUNetSendProperty_Password, kAudioUnitScope_Global),
+    PropertySize::Unknown,
+    read_string,
+    encode_string,
+);
+
+// ---- Deprecated audio unit constants ----
+
+/// The sample rate conversion algorithm as a four-character code
+///
+/// Deprecated by CoreAudio: use
+/// `CONVERTER_SAMPLE_RATE_CONVERTER_COMPLEXITY` instead
+pub const UNIT_SRC_ALGORITHM: Property<u32, Unit, ReadWrite, Listenable, NoExtra> = Property::new(
+    address(kAudioUnitProperty_SRCAlgorithm, kAudioUnitScope_Global),
+    PropertySize::Known(size_of::<u32>() as u32),
+    read_u32,
+    encode_u32,
+);
+
+/// The mappings from MIDI controllers to parameters
+///
+/// Deprecated by CoreAudio: use `UNIT_ALL_PARAMETER_MIDI_MAPPINGS` instead
+pub const UNIT_MIDI_CONTROL_MAPPING: Property<
+    Vec<MIDIControlMapping>,
+    Unit,
+    ReadOnly,
+    Listenable,
+    NoExtra,
+> = Property::new(
+    address(
+        kAudioUnitProperty_MIDIControlMapping,
+        kAudioUnitScope_Global,
+    ),
+    PropertySize::Unknown,
+    read_vec_midi_control_mapping,
+    encode_vec_midi_control_mapping,
+);
+
+/// The preset the audio unit is using
+///
+/// The audio unit keeps ownership of the name, so it must not be released
+///
+/// Deprecated by CoreAudio: use `UNIT_PRESENT_PRESET` instead
+pub const UNIT_CURRENT_PRESET: Property<UnitPreset, Unit, ReadWrite, Listenable, NoExtra> =
+    Property::new(
+        address(kAudioUnitProperty_CurrentPreset, kAudioUnitScope_Global),
+        PropertySize::Unknown,
+        read_borrowed_unit_preset,
+        encode_unit_preset,
     );

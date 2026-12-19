@@ -37,6 +37,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 name = "coreaudio"
 version = "0.6.3"
 dependencies = [
+ "block2",
  "core-foundation",
  "objc2",
  "objc2-audio-toolbox",
@@ -76,7 +77,12 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
+ "bitflags",
+ "block2",
  "objc2",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
  "objc2-foundation",
 ]
 

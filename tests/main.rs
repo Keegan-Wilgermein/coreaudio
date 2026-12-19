@@ -29,6 +29,20 @@ fn main() {
     suite::io_proc::run(test_output, test_input);
 }
 
+/// Everything that doesn't need the test device
+///
+/// Nothing in here changes a setting or plays anything, so it can be run by
+/// itself at any time with `cargo test --test main offline`
+/// Add `--features process-tap` to include taps
+#[test]
+fn offline() {
+    suite::translate::run();
+    suite::hardware::run();
+    suite::unit::run();
+    #[cfg(feature = "process-tap")]
+    suite::tap::run();
+}
+
 /// Helper function to find a device
 /// matching the name of the test device
 ///

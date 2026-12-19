@@ -13,10 +13,17 @@ use objc2_core_audio::AudioObjectPropertyAddress;
 
 // ---- Imports ------------
 use crate::encode::{bytes_u32, bytes_vec_u32};
-use crate::object::{AudioBox, Clock, Plugin, Unit};
 use crate::{
-    Device, Global, Process, Property, SampleRateRange, Stream, System, Tap,
-    property::{Listenable, NeedBoth, NeedElement, NeedQualifier, NoExtra, Qualifier, ReadWrite},
+    data_types::{PropertyList, SampleRateRange},
+    encode::property_list_object,
+    object::{
+        AudioBox, Clock, Control, Device, Global, Plugin, Process, Stream, SubTap, System, Tap,
+        Unit,
+    },
+    property::{
+        Listenable, NeedBoth, NeedElement, NeedQualifier, NoExtra, Property, Qualifier, ReadOnly,
+        ReadWrite, WriteOnly,
+    },
 };
 
 // ---- Traits ------------
@@ -34,7 +41,8 @@ impl Object for Clock {}
 impl Object for Unit {}
 impl Object for Tap {}
 impl Object for Process {}
-
+impl Object for Control {}
+impl Object for SubTap {}
 
 /// Asserts that a property's object type is compatible with an `AudioObject<T>`
 ///
@@ -44,9 +52,18 @@ impl Object for Process {}
 /// - `Stream` and `Global` properties work with `AudioObject<Stream>`
 /// - `Process` and `Global` properties work with `AudioObject<Process>`
 /// - `Tap` and `Global` properties work with `AudioObject<Tap>`
+/// - `SubTap` and `Global` properties work with `AudioObject<SubTap>`
+/// - `Plugin` and `Global` properties work with `AudioObject<Plugin>`
+/// - `AudioBox` and `Global` properties work with `AudioObject<AudioBox>`
+/// - `Clock` and `Global` properties work with `AudioObject<Clock>`
+/// - `Control` and `Global` properties work with `AudioObject<Control>`
+///
+/// `Unit` has none: an audio unit isn't an `AudioObject`, so its properties are
+/// used with an [`AudioUnit`](crate::AudioUnit)
 #[diagnostic::on_unimplemented(
     message = "`{Self}` properties are incompatible with `AudioObject<{T}>`",
-    label = "Use this with `AudioObject<{Self}>` instead"
+    label = "Use this with `AudioObject<{Self}>` instead",
+    note = "`Unit` properties are used with an `AudioUnit`"
 )]
 pub trait ObjectCompatibleWith<T> {}
 
@@ -55,24 +72,48 @@ impl ObjectCompatibleWith<Device> for Device {}
 impl ObjectCompatibleWith<Stream> for Stream {}
 impl ObjectCompatibleWith<Process> for Process {}
 impl ObjectCompatibleWith<Tap> for Tap {}
+impl ObjectCompatibleWith<SubTap> for SubTap {}
+impl ObjectCompatibleWith<Plugin> for Plugin {}
+impl ObjectCompatibleWith<AudioBox> for AudioBox {}
+impl ObjectCompatibleWith<Clock> for Clock {}
+impl ObjectCompatibleWith<Control> for Control {}
 
 impl ObjectCompatibleWith<System> for Global {}
 impl ObjectCompatibleWith<Device> for Global {}
 impl ObjectCompatibleWith<Stream> for Global {}
 impl ObjectCompatibleWith<Process> for Global {}
 impl ObjectCompatibleWith<Tap> for Global {}
+impl ObjectCompatibleWith<SubTap> for Global {}
+impl ObjectCompatibleWith<Plugin> for Global {}
+impl ObjectCompatibleWith<AudioBox> for Global {}
+impl ObjectCompatibleWith<Clock> for Global {}
+impl ObjectCompatibleWith<Control> for Global {}
+
+/// Asserts that a property's access mode permits reading
+///
+/// `ReadOnly` and `ReadWrite` properties implement this trait; attempting to
+/// call `get_property` with a `WriteOnly` property produces a compile error
+#[diagnostic::on_unimplemented(
+    message = "this property is write-only",
+    label = "reading requires properties with `ReadOnly` or `ReadWrite`"
+)]
+pub trait Readable {}
+
+impl Readable for ReadOnly {}
+impl Readable for ReadWrite {}
 
 /// Asserts that a property's access mode permits writing
 ///
-/// Only `ReadWrite` properties implement this trait; attempting to call
-/// `set_property` with a `ReadOnly` property produces a compile error
+/// `ReadWrite` and `WriteOnly` properties implement this trait; attempting to
+/// call `set_property` with a `ReadOnly` property produces a compile error
 #[diagnostic::on_unimplemented(
     message = "this property is read-only",
-    label = "`set_property()` requires properties with `ReadWrite`"
+    label = "`set_property()` requires properties with `ReadWrite` or `WriteOnly`"
 )]
 pub trait Writeable {}
 
 impl Writeable for ReadWrite {}
+impl Writeable for WriteOnly {}
 
 /// Asserts that a property supports change listeners
 ///
@@ -104,7 +145,7 @@ impl HasAllData for NoExtra {}
 ///
 /// Implement this for any type that can serve as qualifier data
 /// The built-in implementations cover the types accepted by CoreAudio
-/// qualifiers (`u32`, `i32`, `Vec<u32>`, and `String`)
+/// qualifiers (`u32`, `i32`, `Vec<u32>`, `String`, and `PropertyList`)
 #[diagnostic::on_unimplemented(
     message = "incorrect qualifier data type",
     label = "check the `.with_qualifier()` method for expected type"
@@ -154,6 +195,19 @@ impl IntoQualifierBytes for String {
 
     fn into_qualifier(self) -> Qualifier {
         Qualifier::from_string(&self)
+    }
+}
+
+impl IntoQualifierBytes for PropertyList {
+    /// Always empty
+    /// CoreAudio takes property lists as a reference to a CoreFoundation
+    /// object, which `into_qualifier` builds
+    fn into_bytes(self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn into_qualifier(self) -> Qualifier {
+        Qualifier::from_object(property_list_object(&self))
     }
 }
 

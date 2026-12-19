@@ -3,7 +3,7 @@
 use crate::errors::{CoreAudioError, ErrorKind};
 use objc2_core_audio::{
     AudioObjectPropertyScope, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
-    kAudioObjectPropertyScopeOutput,
+    kAudioObjectPropertyScopeOutput, kAudioObjectPropertyScopePlayThrough,
 };
 
 /// Whether audio flows into or out of a device
@@ -17,6 +17,10 @@ pub enum Scope {
     Input,
     /// Audio sent to speakers or a line-out
     Output,
+    /// A device's input played straight through to its output
+    ///
+    /// Only properties and controls use it: no stream or device has this scope
+    PlayThrough,
 }
 
 impl Scope {
@@ -26,18 +30,28 @@ impl Scope {
             Self::Global => kAudioObjectPropertyScopeGlobal,
             Self::Input => kAudioObjectPropertyScopeInput,
             Self::Output => kAudioObjectPropertyScopeOutput,
+            Self::PlayThrough => kAudioObjectPropertyScopePlayThrough,
         }
+    }
+
+    /// The scope an `AudioObjectPropertyScope` stands for, if it's one of these
+    pub(crate) fn from_property_scope(value: AudioObjectPropertyScope) -> Option<Self> {
+        [Self::Global, Self::Input, Self::Output, Self::PlayThrough]
+            .into_iter()
+            .find(|scope| scope.property_scope() == value)
     }
 }
 
 impl TryFrom<u32> for Scope {
     type Error = CoreAudioError;
 
+    #[allow(non_upper_case_globals)]
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
             u32::MAX => Ok(Scope::Global),
             0 => Ok(Self::Output),
             1 => Ok(Self::Input),
+            kAudioObjectPropertyScopePlayThrough => Ok(Self::PlayThrough),
             _ => Err(CoreAudioError::from_error_kind(ErrorKind::ScopeConversion)),
         }
     }
@@ -49,6 +63,8 @@ impl From<Scope> for u32 {
             Scope::Global => u32::MAX,
             Scope::Output => 0,
             Scope::Input => 1,
+            // Streams have no such direction, so this is the scope's selector
+            Scope::PlayThrough => kAudioObjectPropertyScopePlayThrough,
         }
     }
 }

@@ -13,15 +13,18 @@ use crate::Time;
 use crate::errors::OSStatus;
 use crate::{
     Scope,
+    buffer_list::BufferList,
     errors::{CoreAudioError, ErrorKind, OSStatusCheck},
     object::{AudioObject, Device},
+    property::Qualifier,
+    read::{read_struct, read_u32},
 };
 use objc2_core_audio::{
     AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceID, AudioDeviceIOProcID,
     AudioDeviceStart, AudioDeviceStop,
 };
-use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
-use std::{ffi::c_void, ptr::NonNull};
+use objc2_core_audio_types::{AudioBuffer as RawBuffer, AudioBufferList, AudioTimeStamp};
+use std::{ffi::c_void, mem::offset_of, ptr::NonNull};
 
 // ---- Structs ------------
 
@@ -97,6 +100,76 @@ impl<'a> AudioBuffer<'a> {
     }
 }
 
+/// A list of buffers registered with a device for `AudioDeviceRead` to fill
+///
+/// Write it to register the buffers, then pass it to `translate` with the same
+/// property to unregister them
+///
+/// Only old devices support this, and an [`IOProc`] does the same job
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredBufferList {
+    buffers: Vec<RegisteredBuffer>,
+}
+
+/// One buffer in a [`RegisteredBufferList`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisteredBuffer {
+    /// The number of interleaved channels in the buffer
+    pub channels: u32,
+    /// The size of the buffer in bytes
+    pub size: u32,
+    /// The memory to fill
+    pub data: *mut c_void,
+}
+
+impl RegisteredBufferList {
+    /// A list with one buffer for each of the device's streams
+    ///
+    /// # Safety
+    /// Every buffer's `data` must point to `size` writable bytes, which have to
+    /// stay valid until the list is unregistered, and mustn't be used while
+    /// `AudioDeviceRead` runs
+    pub unsafe fn new(buffers: Vec<RegisteredBuffer>) -> Self {
+        Self { buffers }
+    }
+
+    /// The buffers in the list
+    pub fn buffers(&self) -> &[RegisteredBuffer] {
+        &self.buffers
+    }
+}
+
+/// Serialises a [`RegisteredBufferList`] as an `AudioBufferList`
+pub(crate) fn encode_registered_buffer_list(value: RegisteredBufferList) -> Qualifier {
+    let mut list = BufferList::with_capacity(value.buffers.len());
+    list.fill(value.buffers.iter().map(|buffer| RawBuffer {
+        mNumberChannels: buffer.channels,
+        mDataByteSize: buffer.size,
+        mData: buffer.data,
+    }));
+    Qualifier::from_bytes(list.bytes())
+}
+
+/// Reads an `AudioBufferList` from `bytes`, with the memory it points to
+pub(crate) fn read_registered_buffer_list(
+    bytes: &[u8],
+) -> Result<RegisteredBufferList, CoreAudioError> {
+    let count = read_u32(bytes)? as usize;
+    let buffers = bytes[offset_of!(AudioBufferList, mBuffers).min(bytes.len())..]
+        .chunks_exact(size_of::<RawBuffer>())
+        .take(count)
+        .map(|chunk| {
+            let raw: RawBuffer = unsafe { read_struct(chunk) }?;
+            Ok(RegisteredBuffer {
+                channels: raw.mNumberChannels,
+                size: raw.mDataByteSize,
+                data: raw.mData,
+            })
+        })
+        .collect::<Result<_, CoreAudioError>>()?;
+    Ok(RegisteredBufferList { buffers })
+}
+
 /// A registered CoreAudio I/O procedure that drives audio rendering
 ///
 /// Obtain one via [`AudioObject::<Device>::add_io_proc`]
@@ -146,6 +219,11 @@ where
 }
 
 impl IOProc {
+    /// The address CoreAudio knows the proc by
+    pub(crate) fn address(&self) -> usize {
+        self.proc_id.map_or(0, |proc_id| proc_id as usize)
+    }
+
     /// Registers `callback` as an I/O proc on `device`
     ///
     /// The device is immediately stopped after creation so that `play` must be
@@ -324,7 +402,7 @@ where
         let list = match client_data.scope {
             Scope::Input => input as *mut AudioBufferList,
             Scope::Output => output,
-            Scope::Global => {
+            Scope::Global | Scope::PlayThrough => {
                 return -1;
             }
         };

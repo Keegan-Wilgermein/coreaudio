@@ -10,9 +10,14 @@ pub mod aggregate;
 pub mod custom;
 pub mod device;
 pub mod errors;
+pub mod hardware;
 pub mod io_proc;
 pub mod listener;
 pub mod object;
+#[cfg(feature = "process-tap")]
+pub mod tap;
+pub mod translate;
+pub mod unit;
 
 use coreaudio::{AudioObject, Device, STREAM_VIRTUAL_FORMAT, Scope};
 use std::time::Duration;
